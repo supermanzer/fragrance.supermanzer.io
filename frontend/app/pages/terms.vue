@@ -87,7 +87,7 @@ const sections: readonly LegalSection[] = [
       `Payments are processed by Stripe. We never see or store your full card number. Stripe's own terms apply to the payment itself.`,
       `Subscriptions renew automatically at the end of each billing period (each month or each year) until you cancel. By subscribing you authorise us, through Stripe, to charge your payment method at each renewal.`,
       `Your access is tied to payment. Each successful payment gives you access up to the end of the period it covers. If a payment fails or is not received, your access will lapse when the paid period ends (see section 8).`,
-      `Each plan includes one recommendation run every 30 days. Runs cannot be saved up or carried over. If a run fails because of a fault on our side, we may retry it or [FAILED-RUN POLICY, e.g. allow one replacement run].`,
+      `Each plan includes one recommendation run every 30 days. Runs cannot be saved up or carried over. If a run fails because of a fault on our side, we may retry it or credit your account with a free month.`,
       `We may change prices or plans. We'll give you at least 30 days' notice by email before a change affects your next renewal, and you may cancel before it takes effect.`,
     ],
   },
@@ -104,7 +104,7 @@ const sections: readonly LegalSection[] = [
     title: '7. Refunds',
     blocks: [
       `Except where the law requires otherwise, payments are non-refundable. We don't give refunds or prorated credits for unused time, for partial periods, for a cancellation part-way through a period, for a plan change, or for months in which you chose not to use the Service.`,
-      `If something went wrong on our side, for example you were charged and a run was never delivered, write to us at support@supermanzer.io and we'll look at it in good faith. [CONSUMER RIGHTS CLAUSE, e.g. Nothing in these Terms limits any refund rights you have under the law where you live.]`,
+      `If something went wrong on our side, for example you were charged and a run was never delivered, write to us at support@supermanzer.io and we'll look at it in good faith. Nothing in these Terms limits any refund rights you have under the law where you live.`,
     ],
   },
   {
