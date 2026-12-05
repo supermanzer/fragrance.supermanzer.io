@@ -18,8 +18,10 @@ from .ai_providers.registry import (
     MissingCredentialError,
     NoActiveAIModelConfigError,
 )
+from .candidate_pool import InsufficientCandidatesError, build_candidate_pool
 from .llm import (
     DedupExhaustedError,
+    extract_fragrances,
     generate_email_content,
     generate_preference_profile,
     select_candidates,
@@ -40,10 +42,14 @@ NON_RETRYABLE_CONFIG_EXCEPTIONS = (
     MissingCredentialError,
     EnumEnforcementUnsupportedError,
 )
-# Beyond config errors: dedup exhaustion is deterministic for an unchanged DB
-# and search pool, and each attempt costs up to 4 calls carrying the full
-# exclusion lists, so the 2 x 300 s retries would only repeat the spend.
-NON_RETRYABLE_EXCEPTIONS = (*NON_RETRYABLE_CONFIG_EXCEPTIONS, DedupExhaustedError)
+# Beyond config errors: dedup exhaustion, and a pool left too small by the
+# user's known fragrances, follow from DB state a retry 300 s later does not
+# change, so the retries would mostly repeat the spend.
+NON_RETRYABLE_EXCEPTIONS = (
+    *NON_RETRYABLE_CONFIG_EXCEPTIONS,
+    DedupExhaustedError,
+    InsufficientCandidatesError,
+)
 
 
 def render_and_send_email(user_id: int, run_id: int) -> None:
@@ -149,12 +155,12 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
     if run_id is None:
         run = RecommendationRun.objects.create(user_id=user_id, status='running')
     else:
-        run = RecommendationRun.objects.get(id=run_id)
+        run = RecommendationRun.objects.get(id=run_id, user_id=user_id)
         run.status = 'running'
         run.error_message = ''
         run.save(update_fields=['status', 'error_message'])
         # Wipe any picks from a previous attempt so retries start clean.
-        Recommendation.objects.filter(run=run).delete()
+        Recommendation.objects.filter(user_id=user_id, run=run).delete()
     try:
         # Resolved once per run, not once per call: a run must not straddle two
         # providers if an admin flips AIModelConfig.is_active mid-run. Resolved
@@ -170,10 +176,12 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
 
         profile = _resolve_profile(user_id=user_id, run_id=run.id, provider=provider)
         results = run_discovery_searches(user_id=user_id, profile_id=profile.id)
-        candidates = select_candidates(
+        entries = extract_fragrances(search_results=results, provider=provider)
+        pool = build_candidate_pool(user_id=user_id, entries=entries, search_results=results)
+        candidates, backups = select_candidates(
             user_id=user_id,
             profile_id=profile.id,
-            search_results=results,
+            pool=pool,
             provider=provider,
         )
         picks = verify_candidates(
@@ -182,6 +190,7 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
             candidates=candidates,
             profile=profile,
             provider=provider,
+            backups=backups,
         )
         generate_email_content(run_id=run.id, verified_picks=picks, provider=provider)
         run.status = 'done'
@@ -189,8 +198,8 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
         run.save(update_fields=['status', 'email_status'])
         send_recommendation_email.delay(user_id=user_id, run_id=run.id)
     except Exception as exc:
-        # Config errors and dedup exhaustion fail immediately, on any attempt —
-        # retrying can't fix them. Everything else keeps the existing
+        # Config errors, dedup exhaustion and a too-small pool fail immediately,
+        # on any attempt — retrying can't fix them. Everything else keeps the existing
         # retry-then-fail behavior.
         # Either way, the message that lands in run.error_message (served to
         # the frontend via the authenticated /runs/ API) is sanitized: a raw
@@ -203,4 +212,12 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
             run.error_message = sanitize_sdk_error_message(exc)
             run.save(update_fields=['status', 'error_message'])
             raise
-        raise self.retry(exc=exc, countdown=300)
+        # Scheduled runs arrive without run_id; passing it makes the retry reuse
+        # this row (and wipe its picks) instead of creating another. args=[]
+        # replaces the original positional user_id.
+        raise self.retry(
+            exc=exc,
+            countdown=300,
+            args=[],
+            kwargs={'user_id': user_id, 'run_id': run.id},
+        )

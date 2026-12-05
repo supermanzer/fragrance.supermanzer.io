@@ -5,8 +5,8 @@ Shared conformance-check logic for a (family, model_id) pair, extracted out
 of manage.py verify_ai_model so it has exactly one implementation shared by
 two callers: the CLI command and the AIModelConfig admin change-page button.
 
-Runs all four real pipeline schema shapes (profile, candidates, replacement,
-email-content-with-enum) against a provider and validates each response
+Runs all five real pipeline schema shapes (profile, extraction, candidates,
+replacement, email-content-with-enum) against a provider and validates each response
 structurally — including the enum constraint on email-content, the one call
 where a wrong/hallucinated name would silently corrupt a RecommendationRun if
 enum weren't actually grammar-enforced (see registry.py's
@@ -15,7 +15,7 @@ EnumEnforcementUnsupportedError docstring).
 `persist_verification_results` is the single place that decides how a
 conformance run changes an AIModelConfig row's trust fields:
 
-- Full 4/4 pass: verified_at is stamped, supports_enum_enforcement is set
+- Full pass (every check): verified_at is stamped, supports_enum_enforcement is set
   from the outcome of the email-content-with-enum check specifically (that's
   the one check that actually exercises enum-constrained output), and
   supports_strict_schema is set to the same full-pass outcome — see the
@@ -40,6 +40,8 @@ that already exists for (family, model_id); an operator creates the row via
 /admin/ first.
 """
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import anthropic
@@ -54,6 +56,13 @@ from ..llm import (
     EMAIL_CONTENT_PROMPT,
     EMAIL_CONTENT_TOOL_DESCRIPTION,
     EMAIL_CONTENT_TOOL_NAME,
+    EXPECTED_CANDIDATE_COUNT,
+    EXTRACTION_MAX_TOKENS,
+    EXTRACTION_PROMPT,
+    EXTRACTION_SCHEMA,
+    EXTRACTION_TOOL_DESCRIPTION,
+    EXTRACTION_TOOL_NAME,
+    MAX_EXTRACTED_ENTRIES,
     PROFILE_PROMPT,
     PROFILE_SCHEMA,
     PROFILE_TOOL_DESCRIPTION,
@@ -62,7 +71,12 @@ from ..llm import (
     REPLACEMENT_SCHEMA,
     REPLACEMENT_TOOL_DESCRIPTION,
     REPLACEMENT_TOOL_NAME,
+    CandidateCountError,
     build_email_content_tool_schema,
+    format_candidate_pool,
+    format_picks,
+    format_search_results,
+    parse_selection,
 )
 from ..models import AIModelConfig
 from .base import StructuredLLMProvider, StructuredOutputError, sanitize_sdk_error_message
@@ -88,14 +102,29 @@ DUMMY_SEARCH_RESULTS = (
     "- Grand Soir by Maison Francis Kurkdjian: A rich amber with benzoin. (https://example.com/grand-soir)\n"
     "- Santal 33 by Le Labo: Sandalwood, leather and cedar. (https://example.com/santal-33)"
 )
+# The extraction and candidates checks use the same fragrances as structured input.
+_DUMMY_ENTRIES = re.findall(
+    r"^- (.+?) by (.+?): (.+?) \((https://\S+)\)$", DUMMY_SEARCH_RESULTS, flags=re.MULTILINE
+)
+DUMMY_DISCOVERY_RESULTS = [
+    {"title": f"{name} by {house}", "content": text, "url": url}
+    for name, house, text, url in _DUMMY_ENTRIES
+]
+DUMMY_CANDIDATE_POOL = [
+    {"name": name, "house": house, "source_url": url, "source_count": 1, "excerpt": text}
+    for name, house, text, url in _DUMMY_ENTRIES
+]
 DUMMY_CONFIRMED_NAMES = ["Aventus", "Bleu de Chanel"]
-DUMMY_PICKS_TEXT = "- Aventus by Creed\n- Bleu de Chanel by Chanel"
+DUMMY_PICKS = [
+    {"name": "Aventus", "house": "Creed"},
+    {"name": "Bleu de Chanel", "house": "Chanel"},
+]
 
 # The one check that actually requests enum-constrained structured output
 # (see anthropic_provider.py's _contains_enum: it's the only schema of the
-# four containing an `enum`, so it's the only call where Anthropic's adapter
+# five containing an `enum`, so it's the only call where Anthropic's adapter
 # sets tool_def["strict"] = True at all). supports_enum_enforcement is set
-# from this check's outcome alone, never from the other three.
+# from this check's outcome alone, never from the others.
 ENUM_CHECK_LABEL = "email-content-with-enum"
 
 
@@ -118,8 +147,8 @@ class CheckResult:
 
 def _validate_against_schema(data: object, schema: dict, path: str = "$") -> list[str]:
     """
-    Minimal JSON Schema validator covering exactly the subset our four
-    pipeline schemas use (object/array/string, properties/required/items/enum/
+    Minimal JSON Schema validator covering exactly the subset our
+    pipeline schemas use (object/array/string/integer, properties/required/items/enum/
     additionalProperties/minItems/maxItems) — not a general-purpose validator.
     """
     errors: list[str] = []
@@ -166,7 +195,35 @@ def _validate_against_schema(data: object, schema: dict, path: str = "$") -> lis
         elif "enum" in schema and data not in schema["enum"]:
             errors.append(f"{path}: value {data!r} not in enum {schema['enum']}")
 
+    elif expected_type == "integer":
+        if type(data) is not int:
+            errors.append(f"{path}: expected integer, got {type(data).__name__}")
+
     return errors
+
+
+def _check_extraction(response: dict) -> list[str]:
+    """The pipeline needs enough extracted entries that really are in the results."""
+    text = " ".join(r["title"].casefold() for r in DUMMY_DISCOVERY_RESULTS)
+    grounded = {
+        entry["name"].casefold()
+        for entry in response["fragrances"]
+        if entry["name"].strip() and entry["name"].casefold() in text
+    }
+    if len(grounded) < EXPECTED_CANDIDATE_COUNT:
+        return [
+            f"$.fragrances: expected at least {EXPECTED_CANDIDATE_COUNT} fragrances "
+            f"named in the results, got {len(grounded)}"
+        ]
+    return []
+
+
+def _check_selection(response: dict) -> list[str]:
+    try:
+        parse_selection(response=response, pool_size=len(DUMMY_CANDIDATE_POOL))
+    except CandidateCountError as exc:
+        return [f"$.indices: {exc}"]
+    return []
 
 
 def _build_checks() -> list[dict]:
@@ -183,19 +240,31 @@ def _build_checks() -> list[dict]:
             "max_tokens": 1024,
         },
         {
+            "label": "extraction",
+            "prompt": EXTRACTION_PROMPT.format(
+                search_results=format_search_results(results=DUMMY_DISCOVERY_RESULTS),
+                max_entries=MAX_EXTRACTED_ENTRIES,
+            ),
+            "tool_name": EXTRACTION_TOOL_NAME,
+            "description": EXTRACTION_TOOL_DESCRIPTION,
+            "schema": EXTRACTION_SCHEMA,
+            "max_tokens": EXTRACTION_MAX_TOKENS,
+            "validate": _check_extraction,
+        },
+        {
             "label": "candidates",
             "prompt": CANDIDATES_PROMPT.format(
                 loved_notes="oud, amber",
                 liked_notes="citrus",
                 disliked_notes="aquatic",
                 owns_list="Aventus",
-                past_recommendations=DUMMY_PAST_RECOMMENDATIONS,
-                search_results=DUMMY_SEARCH_RESULTS,
+                candidates=format_candidate_pool(pool=DUMMY_CANDIDATE_POOL),
             ),
             "tool_name": CANDIDATES_TOOL_NAME,
             "description": CANDIDATES_TOOL_DESCRIPTION,
             "schema": CANDIDATES_SCHEMA,
             "max_tokens": 1024,
+            "validate": _check_selection,
         },
         {
             "label": "replacement",
@@ -205,7 +274,7 @@ def _build_checks() -> list[dict]:
                 liked_notes="citrus",
                 disliked_notes="aquatic",
                 past_recommendations=DUMMY_PAST_RECOMMENDATIONS,
-                search_results=DUMMY_SEARCH_RESULTS,
+                search_results=format_search_results(results=DUMMY_DISCOVERY_RESULTS),
             ),
             "tool_name": REPLACEMENT_TOOL_NAME,
             "description": REPLACEMENT_TOOL_DESCRIPTION,
@@ -217,7 +286,7 @@ def _build_checks() -> list[dict]:
             "prompt": EMAIL_CONTENT_PROMPT.format(
                 loved_notes="oud, amber",
                 liked_notes="citrus",
-                picks=DUMMY_PICKS_TEXT,
+                picks=format_picks(picks=DUMMY_PICKS),
             ),
             "tool_name": EMAIL_CONTENT_TOOL_NAME,
             "description": EMAIL_CONTENT_TOOL_DESCRIPTION,
@@ -231,10 +300,10 @@ def _build_checks() -> list[dict]:
 
 def run_verification_checks(*, provider: StructuredLLMProvider) -> list[CheckResult]:
     """
-    Issues all four pipeline schema shapes against `provider` and validates
+    Issues all five pipeline schema shapes against `provider` and validates
     each response. Never raises for a per-check provider/schema failure —
-    those become a failing CheckResult so the caller can report all four
-    outcomes together; only truly unexpected bugs in this function itself
+    those become a failing CheckResult so the caller can report every
+    outcome together; only truly unexpected bugs in this function itself
     would propagate.
     """
     results: list[CheckResult] = []
@@ -261,7 +330,7 @@ def run_verification_checks(*, provider: StructuredLLMProvider) -> list[CheckRes
             # that check, a 400 rejecting the request shape IS the signal
             # this harness exists to catch, so it's a definitive failure.
             #
-            # On the other three checks (profile, candidates, replacement),
+            # On the other checks (profile, extraction, candidates, replacement),
             # nothing about the request ever asks for strict/enum mode, so a
             # BadRequestError there cannot mean "the model rejected
             # strict-schema mode" — it means something else entirely
@@ -300,6 +369,9 @@ def run_verification_checks(*, provider: StructuredLLMProvider) -> list[CheckRes
             continue
 
         errors = _validate_against_schema(data=response, schema=check["schema"])
+        validate: Callable[[dict], list[str]] | None = check.get("validate")
+        if validate is not None and not errors:
+            errors = validate(response)
         if errors:
             results.append(CheckResult(label=label, passed=False, detail="; ".join(errors)))
         else:
@@ -371,10 +443,10 @@ def persist_verification_results(
         # anthropic_provider.py's _contains_enum), while the OpenAI/Qwen
         # adapter requests strict json_schema mode for *every* call
         # (openai_provider.py's _to_strict_schema is applied unconditionally).
-        # A full 4/4 pass is the one signal that generalizes across both
+        # A full pass is the one signal that generalizes across both
         # designs: for OpenAI/Qwen it directly proves strict mode held across
-        # all four shapes, and for Anthropic it proves the one call that
-        # exercises strict mode passed alongside three calls that didn't need
+        # every shape, and for Anthropic it proves the one call that
+        # exercises strict mode passed alongside the calls that didn't need
         # it. Anything narrower would either be family-specific logic living
         # in a family-agnostic function, or would double as a second copy of
         # the enum check with a different name.

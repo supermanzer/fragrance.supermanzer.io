@@ -44,6 +44,7 @@ from .ai_providers.base import PROVIDER_TIMEOUT_SECONDS, StructuredLLMProvider, 
 from .ai_providers.openai_provider import OpenAIProvider, _to_strict_schema
 from .ai_providers.qwen_provider import DASHSCOPE_BASE_URL_DEFAULT, QwenProvider
 from .ai_providers.verification import (
+    DUMMY_DISCOVERY_RESULTS,
     CheckResult,
     PersistOutcome,
     persist_verification_results,
@@ -774,46 +775,57 @@ class CandidateCountValidationTests(TestCase):
             search_angle_1="x",
             search_angle_2="y",
         )
+        self.pool = [
+            {"name": f"Candidate {i}", "house": "H", "source_url": "", "source_count": 1, "excerpt": ""}
+            for i in range(7)
+        ]
 
-    def test_four_candidates_rejected(self) -> None:
-        provider = _FakeProvider(
-            response={"candidates": [{"name": "A", "house": "H"}] * 4}
-        )
-        with self.assertRaises(CandidateCountError):
-            select_candidates(
-                user_id=self.user.id,
-                profile_id=self.profile.id,
-                search_results="",
-                provider=provider,
-            )
-
-    def test_six_candidates_rejected(self) -> None:
-        provider = _FakeProvider(
-            response={"candidates": [{"name": "A", "house": "H"}] * 6}
-        )
-        with self.assertRaises(CandidateCountError):
-            select_candidates(
-                user_id=self.user.id,
-                profile_id=self.profile.id,
-                search_results="",
-                provider=provider,
-            )
-
-    def test_exactly_five_candidates_accepted(self) -> None:
-        provider = _FakeProvider(
-            response={
-                "candidates": [
-                    {"name": f"Candidate {i}", "house": "H"} for i in range(5)
-                ]
-            }
-        )
-        result = select_candidates(
+    def _select(self, indices: object) -> tuple[list[dict], list[dict]]:
+        return select_candidates(
             user_id=self.user.id,
             profile_id=self.profile.id,
-            search_results="",
-            provider=provider,
+            pool=self.pool,
+            provider=_FakeProvider(response={"indices": indices}),
         )
-        self.assertEqual(len(result), 5)
+
+    def test_four_indices_rejected(self) -> None:
+        with self.assertRaises(CandidateCountError):
+            self._select([0, 1, 2, 3])
+
+    def test_unusable_picks_rejected(self) -> None:
+        for bad in (
+            [0, 1, 2, 3, 3],
+            [0, 1, 2, 3, 7],
+            [0, 1, 2, 3, -1],
+            [0, 1, 2, 3, "4"],
+            [0, True, 2, 3, 4],
+            [0, 1, 2, 3, 4.0],
+            "01234",
+            None,
+        ):
+            with self.subTest(bad=bad), self.assertRaises(CandidateCountError):
+                self._select(bad)
+
+    def test_valid_indices_map_to_pool_entries_in_ranked_order(self) -> None:
+        picks, backups = self._select([6, 4, 3, 2, 1, 5])
+        self.assertEqual([p["name"] for p in picks], [f"Candidate {i}" for i in (6, 4, 3, 2, 1)])
+        self.assertEqual([b["name"] for b in backups], ["Candidate 5", "Candidate 0"])
+
+    def test_unusable_backups_are_skipped_not_fatal(self) -> None:
+        with self.assertLogs("fragrance.llm", level="WARNING"):
+            picks, backups = self._select([0, 1, 2, 3, 4, 4, 99, "x", 6])
+        self.assertEqual(len(picks), 5)
+        self.assertEqual([b["name"] for b in backups], ["Candidate 6", "Candidate 5"])
+
+    def test_another_users_profile_is_not_readable(self) -> None:
+        other = User.objects.create_user(username="frank", password="x")
+        with self.assertRaises(PreferenceProfile.DoesNotExist):
+            select_candidates(
+                user_id=other.id,
+                profile_id=self.profile.id,
+                pool=self.pool,
+                provider=_FakeProvider(response={"indices": [0, 1, 2, 3, 4]}),
+            )
 
     def test_select_replacement_missing_field_rejected(self) -> None:
         provider = _FakeProvider(response={"name": "Only Has A Name"})
@@ -821,7 +833,7 @@ class CandidateCountValidationTests(TestCase):
             select_replacement(
                 user_id=self.user.id,
                 failed_candidate={"name": "Failed", "house": "Nowhere"},
-                search_results="",
+                search_results=[{"title": "t", "url": "", "content": "c"}],
                 profile=self.profile,
                 provider=provider,
             )
@@ -1205,6 +1217,13 @@ def _echo_query_search(query: str, num_results: int = 5) -> list[dict]:
     return [{"title": query, "url": "https://fragrantica.com/x", "content": "c"}]
 
 
+def _discovery_and_echo_search(query: str, num_results: int = 5) -> list[dict]:
+    if "fragrance review" in query:
+        return _echo_query_search(query=query)
+    listed = ", ".join(f"Candidate {i}" for i in range(5))
+    return [{"title": listed, "url": f"https://example.com/{query[:3]}", "content": "c"}]
+
+
 class MonthlyFragranceRunTests(TestCase):
     def setUp(self) -> None:
         # Migration 0006 seeds a default active row into every fresh test
@@ -1239,7 +1258,10 @@ class MonthlyFragranceRunTests(TestCase):
                     "search_angle_1": "niche oud",
                     "search_angle_2": "amber 2026",
                 },
-                "select_candidates": {"candidates": candidates},
+                "extract_fragrances": {
+                    "fragrances": [{**c, "result_index": 0} for c in candidates]
+                },
+                "select_candidates": {"indices": [0, 1, 2, 3, 4]},
                 "generate_email_content": {
                     "intro": "Welcome back, Dave.",
                     "rationales": [
@@ -1255,7 +1277,8 @@ class MonthlyFragranceRunTests(TestCase):
                 "fragrance.tasks.registry.build_provider", return_value=scripted
             ),
             patch(
-                "fragrance.search.searxng_search", side_effect=_echo_query_search
+                "fragrance.search.searxng_search",
+                side_effect=_discovery_and_echo_search,
             ),
             patch("fragrance.tasks.send_recommendation_email.delay") as mock_delay,
         ):
@@ -1274,7 +1297,12 @@ class MonthlyFragranceRunTests(TestCase):
         tool_names_called = [c["tool_name"] for c in scripted.calls]
         self.assertEqual(
             tool_names_called,
-            ["create_profile", "select_candidates", "generate_email_content"],
+            [
+                "create_profile",
+                "extract_fragrances",
+                "select_candidates",
+                "generate_email_content",
+            ],
         )
 
     def test_failure_path_no_active_ai_model_config_fails_run_with_clear_message(
@@ -1357,9 +1385,14 @@ _VALID_REPLACEMENT_RESPONSE = {"name": "Oud Wood", "house": "Tom Ford"}
 
 
 def _valid_candidates_response(count: int = 5) -> dict:
+    return {"indices": list(range(count))}
+
+
+def _valid_extraction_response() -> dict:
     return {
-        "candidates": [
-            {"name": f"Candidate {i}", "house": f"House {i}"} for i in range(count)
+        "fragrances": [
+            {"name": r["title"].split(" by ")[0], "house": "H", "result_index": i}
+            for i, r in enumerate(DUMMY_DISCOVERY_RESULTS)
         ]
     }
 
@@ -1407,6 +1440,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProvider(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1422,7 +1456,7 @@ class VerifyAIModelCommandTests(TestCase):
                 stdout=out,
             )
 
-        self.assertIn("4/4 schema checks passed", out.getvalue())
+        self.assertIn("5/5 schema checks passed", out.getvalue())
         config = AIModelConfig.objects.get(
             family="anthropic", model_id="claude-haiku-4-5-20251001"
         )
@@ -1433,6 +1467,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProvider(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1458,6 +1493,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProvider(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(count=4),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1473,7 +1509,7 @@ class VerifyAIModelCommandTests(TestCase):
                     stdout=out,
                 )
         self.assertIn("FAIL", out.getvalue())
-        self.assertIn("3/4 schema checks passed", out.getvalue())
+        self.assertIn("4/5 schema checks passed", out.getvalue())
 
     @override_settings(ANTHROPIC_API_KEY="sk-test")
     def test_full_pass_persists_enum_and_strict_schema_flags_alongside_verified_at(
@@ -1485,6 +1521,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProvider(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1528,6 +1565,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProvider(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(count=4),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1575,6 +1613,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": connection_error,
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1623,6 +1662,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": bad_request_error,
@@ -1639,7 +1679,7 @@ class VerifyAIModelCommandTests(TestCase):
                 )
 
         self.assertNotIn("Could not complete verification", out.getvalue())
-        self.assertIn("3/4 schema checks passed", out.getvalue())
+        self.assertIn("4/5 schema checks passed", out.getvalue())
         config = AIModelConfig.objects.get(
             family="anthropic", model_id="claude-haiku-4-5-20251001"
         )
@@ -1675,6 +1715,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": bad_request_error,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1730,6 +1771,7 @@ class VerifyAIModelCommandTests(TestCase):
         scripted = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": bad_request_error,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": bad_request_error,
                 "select_replacement": bad_request_error,
                 "generate_email_content": bad_request_error,
@@ -1767,6 +1809,7 @@ class RunVerificationChecksClassificationTests(TestCase):
         provider = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": connection_error,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1792,6 +1835,7 @@ class RunVerificationChecksClassificationTests(TestCase):
         provider = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": bad_request_error,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1817,6 +1861,7 @@ class RunVerificationChecksClassificationTests(TestCase):
         provider = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": bad_request_error,
@@ -1833,6 +1878,7 @@ class RunVerificationChecksClassificationTests(TestCase):
         provider = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": StructuredOutputError("malformed"),
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),
@@ -1847,6 +1893,7 @@ class RunVerificationChecksClassificationTests(TestCase):
         provider = _ScriptedProviderWithErrors(
             responses_by_tool={
                 "create_profile": _VALID_PROFILE_RESPONSE,
+                "extract_fragrances": _valid_extraction_response(),
                 "select_candidates": _valid_candidates_response(count=4),
                 "select_replacement": _VALID_REPLACEMENT_RESPONSE,
                 "generate_email_content": _valid_email_content_response(),

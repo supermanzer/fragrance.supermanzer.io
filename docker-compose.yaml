@@ -88,6 +88,9 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     command: /app/.venv/bin/python -m celery -A config worker -l info --concurrency 1
+    # Compose's default stop grace is 10s. A recommendation run takes minutes and the worker acks
+    # early, so a recreate that SIGKILLs it mid-run loses the task and strands its run row.
+    stop_grace_period: 120s
     env_file: backend/.env
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD}

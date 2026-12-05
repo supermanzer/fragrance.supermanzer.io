@@ -9,6 +9,7 @@ and its own reading of the prompt are never relied on. No network calls.
 """
 
 import logging
+import re
 import unicodedata
 from dataclasses import dataclass
 
@@ -16,9 +17,9 @@ from .models import Fragrance, Recommendation
 from .slugs import (
     combined_slug,
     core_name,
+    houses_compatible,
     is_invalid_name,
     is_unknown_house,
-    same_fragrance,
     slugify_house,
 )
 
@@ -144,11 +145,47 @@ def batch_known(candidates: list[dict]) -> list[KnownFragrance]:
     ]
 
 
+_POSSESSIVE = re.compile(r"['‘’ʼ`´\uff07]s\b", re.IGNORECASE)
+
+
+def strip_possessives(text: str) -> str:
+    """"Dior's Sauvage" -> "Dior Sauvage". Slugging alone would give "diors"."""
+    return _POSSESSIVE.sub("", text)
+
+
+def name_variants(name: str, houses: tuple[str, ...]) -> set[str]:
+    """
+    The core name, plus forms with one of `houses` removed from the front or
+    from a trailing "by <house>". Names extracted from web text often carry the
+    house ("Dior Sauvage"). For matching only; stored names are never rewritten.
+    """
+    core = core_name(name)
+    if not core:
+        return set()
+    bases = {core, core_name(strip_possessives(name))} - {""}
+    variants = set(bases)
+    for house_slug in filter(None, (slugify_house(house) for house in houses)):
+        for base in bases:
+            if base.startswith(f"{house_slug}-"):
+                variants.add(base.removeprefix(f"{house_slug}-"))
+            if base.endswith(f"-by-{house_slug}"):
+                variants.add(base.removesuffix(f"-by-{house_slug}"))
+    return variants
+
+
+def shares_name(name_a: str, house_a: str, name_b: str, house_b: str) -> bool:
+    houses = (house_a, house_b)
+    return bool(
+        name_variants(name=name_a, houses=houses) & name_variants(name=name_b, houses=houses)
+    )
+
+
 def _match(candidate: dict, known: KnownFragrance) -> bool:
     if known.any_house:
         return core_name(candidate["name"]) == core_name(known.name) != ""
-    return same_fragrance(
-        candidate["name"], candidate.get("house", ""), known.name, known.house
+    house = candidate.get("house", "")
+    return houses_compatible(house, known.house) and shares_name(
+        name_a=candidate["name"], house_a=house, name_b=known.name, house_b=known.house
     )
 
 
@@ -166,7 +203,7 @@ def partition_candidates(
                 )
             )
             continue
-        rejection = _first_rejection(candidate, known + batch_known(kept))
+        rejection = first_rejection(candidate=candidate, known=known + batch_known(kept))
         if rejection is None:
             kept.append(candidate)
         else:
@@ -174,7 +211,7 @@ def partition_candidates(
     return kept, rejections
 
 
-def _first_rejection(candidate: dict, known: list[KnownFragrance]) -> Rejection | None:
+def first_rejection(candidate: dict, known: list[KnownFragrance]) -> Rejection | None:
     for entry in known:
         if _match(candidate, entry):
             wildcard = not entry.any_house and (
