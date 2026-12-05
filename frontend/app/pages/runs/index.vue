@@ -69,7 +69,7 @@
         />
         <p class="text-body-1 text-medium-emphasis">No runs yet.</p>
         <p class="text-body-2 text-medium-emphasis mt-1">
-          Trigger a run to generate your first five fragrance picks, curated from your collection.
+          Trigger a run to generate your first set of up to five fragrance picks, curated from your collection.
         </p>
         <VBtn
           color="primary"

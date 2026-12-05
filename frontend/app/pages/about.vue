@@ -20,14 +20,14 @@
             class="text-h3 mb-6"
             style="font-weight: 400; line-height: 1.2"
           >
-            Five scents, chosen from your lived experience.
+            Up to five scents, chosen from your lived experience.
           </h1>
           <p
             class="text-body-1"
             style="max-width: 520px; line-height: 1.8"
           >
             Each month, this tool reads your entire fragrance collection. What you own. What you like. What
-            hasn't been right. Then it returns five picks that follow your taste's own logic forward,
+            hasn't been right. Then it returns up to five picks that follow your taste's own logic forward,
             further into the territory your collection is already exploring.
           </p>
         </VCol>
@@ -299,17 +299,17 @@ const steps: readonly Step[] = [
   {
     number: '03',
     title: 'Curating the shortlist',
-    body: 'Five candidates are selected, then each one verified: real, currently available, genuinely new to you. The system checks against everything it has recommended before and never repeats itself.',
+    body: 'Up to five candidates are selected, then each one verified: real, currently available, genuinely new to you. The system checks against everything it has recommended before and never repeats itself.',
   },
   {
     number: '04',
     title: 'Arriving in your inbox',
-    body: 'A personal letter arrives by email. Five picks, each with its own reasoning, written around your actual collection.',
+    body: 'A personal letter arrives by email. Up to five picks, each with its own reasoning, written around your actual collection.',
   },
 ]
 
 const stats: readonly Stat[] = [
-  { figure: '5', caption: 'picks, delivered every month, never the same fragrance twice' },
+  { figure: '5', caption: 'picks at most, delivered every month, never the same fragrance twice' },
   { figure: '0', caption: "strangers' preferences in the model. Only your collection decides what shows up in your inbox." },
   { figure: '1', caption: 'owner. This tool was built for one collection and tuned for nothing else.' },
 ]

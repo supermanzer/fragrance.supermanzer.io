@@ -27,7 +27,7 @@
             style="max-width: 520px; line-height: 1.8"
           >
             Sign in and tell it what's in your collection: what you own, what you like, what missed the
-            mark. Once a month it searches, verifies, and sends five fragrances chosen to push your
+            mark. Once a month it searches, verifies, and sends up to five fragrances chosen to push your
             taste further in the direction it's already heading.
           </p>
 
@@ -234,7 +234,7 @@ definePageMeta({ layout: 'public', auth: false })
 useSeoMeta({
   title: 'Fragrance recommendations, built from what you already own',
   description:
-    "Tell it what you own, like, and what missed the mark. Once a month it searches, verifies, and emails five fragrances chosen to push your taste further in the direction it's already heading.",
+    "Tell it what you own, like, and what missed the mark. Once a month it searches, verifies, and emails up to five fragrances chosen to push your taste further in the direction it's already heading.",
   ogTitle: 'Fragrance recommendations, built from what you already own',
   ogDescription:
     'A personal fragrance recommendation letter, built entirely from your own collection.',
@@ -261,13 +261,13 @@ const benefitBlocks: readonly BenefitBlock[] = [
     icon: 'mdi-check-decagram-outline',
     label: 'The process',
     headline: 'Verified before it ever reaches your inbox.',
-    body: 'Five candidates are found, checked against everything recommended before, and confirmed real and currently available. Each one is new to you and still on the shelf.',
+    body: 'Up to five candidates are found, checked against everything recommended before, and confirmed real and currently available. Each one is new to you and still on the shelf.',
   },
   {
     icon: 'mdi-email-outline',
     label: 'The delivery',
     headline: 'One email a month, written around your taste.',
-    body: 'A short letter arrives, once a month. Five fragrances, each with the reason it was picked for you.',
+    body: 'A short letter arrives, once a month. Up to five fragrances, each with the reason it was picked for you.',
   },
 ]
 
