@@ -943,7 +943,7 @@ class DiscoverySearchTests(TestCase):
         raw = [_result(title="A\x00\nB", content="y" * 5000)]
         with patch("fragrance.search.searxng_search", return_value=raw) as search:
             results = run_discovery_searches(user_id=user.id, profile_id=profile.id)
-        self.assertEqual(search.call_count, 2)
+        self.assertEqual(search.call_count, 3)
         self.assertEqual(search.call_args.kwargs["num_results"], DISCOVERY_RESULTS_PER_QUERY)
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["title"], "A B")

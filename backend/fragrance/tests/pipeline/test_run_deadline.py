@@ -189,10 +189,10 @@ class RetryQueryVariationTests(TestCase):
         return [call.kwargs["pageno"] for call in search.call_args_list]
 
     def test_the_first_attempt_asks_for_the_first_page(self) -> None:
-        self.assertEqual(self._pagenos(attempt=1), [1, 1])
+        self.assertEqual(self._pagenos(attempt=1), [1, 1, 1])
 
     def test_a_retry_attempt_asks_for_a_later_page(self) -> None:
-        self.assertEqual(self._pagenos(attempt=3), [3, 3])
+        self.assertEqual(self._pagenos(attempt=3), [3, 3, 3])
 
     def test_the_page_reaches_searxng_only_when_it_is_not_the_first(self) -> None:
         for pageno, expected in ((1, None), (3, "3")):

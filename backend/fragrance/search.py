@@ -6,6 +6,8 @@ settings.SEARXNG_URL — the URL is shared infrastructure, not per-user config.
 """
 
 import logging
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
@@ -36,6 +38,16 @@ MAX_QUERY_CHARS = 400
 # ("!!g" redirects to another site), ":lang" and "<timeout".
 _QUERY_COMMAND_PREFIXES = ("!", ":", "<")
 
+# The third discovery query targets fragrance reference sites, because the
+# general results are mostly SEO listicles. No freshness filter: old
+# fragrances are welcome.
+FRAGRANCE_SOURCE_SITES = ("fragrantica.com", "basenotes.net", "parfumo.com")
+MAX_SITE_QUERY_THEME_CHARS = 200
+
+# Retry attempts reword the angles with these terms in turn (attempt 2 uses the
+# first), on top of asking for a later result page.
+RETRY_QUERY_SUFFIXES = ("hidden gems", "recommendations", "underrated", "similar to favorites", "best")
+
 
 def sanitize_query(query: str) -> str:
     """Queries contain web- and model-derived text; drops SearXNG command words."""
@@ -43,11 +55,16 @@ def sanitize_query(query: str) -> str:
     return " ".join(w for w in words if not w.startswith(_QUERY_COMMAND_PREFIXES))
 
 
+def _engine_label(name: object) -> str:
+    return normalize_label(str(name), max_chars=40)
+
+
 def searxng_search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
     check_deadline()
     params = {"q": sanitize_query(query=query), "format": "json", "categories": "general"}
     if pageno > 1:
         params["pageno"] = str(pageno)
+    started = time.perf_counter()
     resp = requests.get(
         url=f"{settings.SEARXNG_URL}/search",
         params=params,
@@ -55,18 +72,49 @@ def searxng_search(query: str, num_results: int = 5, pageno: int = 1) -> list[di
         timeout=30,
         allow_redirects=False,
     )
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    if not resp.ok or 300 <= resp.status_code < 400:
+        logger.warning("searxng search failed: status=%s elapsed_ms=%s", resp.status_code, elapsed_ms)
     resp.raise_for_status()
     if 300 <= resp.status_code < 400:
         raise requests.HTTPError(f"SearXNG answered with a redirect ({resp.status_code}).")
-    results = resp.json().get("results", [])[:num_results]
+    payload = resp.json()
+    all_results = payload.get("results", [])
+    _log_search_diagnostics(
+        payload=payload, results=all_results, status=resp.status_code, elapsed_ms=elapsed_ms, pageno=pageno
+    )
     return [
         {
             "title": r.get("title", ""),
             "url": r.get("url", ""),
             "content": r.get("content", ""),
         }
-        for r in results
+        for r in all_results[:num_results]
     ]
+
+
+def _log_search_diagnostics(*, payload: dict, results: list[dict], status: int, elapsed_ms: int, pageno: int) -> None:
+    """
+    One line per search: how many results, which engines produced them, which
+    did not answer. Deliberately carries no query text and no result URLs or
+    titles: the query is built from the user's taste data.
+    """
+    engines: Counter[str] = Counter()
+    for result in results:
+        for name in result.get("engines") or []:
+            engines[_engine_label(name)] += 1
+    unresponsive = sorted(
+        f"{_engine_label(entry[0])}:{normalize_label(str(entry[1]), max_chars=40)}"
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2
+        else _engine_label(entry)
+        for entry in payload.get("unresponsive_engines") or []
+    )
+    level = logging.WARNING if len(results) == 0 or len(engines) <= 1 else logging.INFO
+    logger.log(
+        level,
+        "searxng search: status=%s results=%d engines=%s unresponsive=%s pageno=%d elapsed_ms=%d",
+        status, len(results), dict(sorted(engines.items())), unresponsive, pageno, elapsed_ms,
+    )
 
 
 def _bounded_result(result: dict) -> dict:
@@ -78,19 +126,42 @@ def _bounded_result(result: dict) -> dict:
     }
 
 
+def _strip_site_operators(text: str) -> str:
+    """Model-derived angle text must not add or override the `site:` filter of the source query."""
+    return " ".join(w for w in text.split() if not w.lower().startswith("site:"))
+
+
+def discovery_queries(*, profile: PreferenceProfile, attempt: int = 1) -> list[str]:
+    """
+    The discovery queries for one attempt: both search angles, then a third
+    aimed at fragrance reference sites. Attempt 1 uses the angles as written; a
+    retry appends a deterministic reword term (and the caller asks for a later
+    page), because the profile is reused while the collection is unchanged.
+    """
+    angles = [profile.search_angle_1, profile.search_angle_2]
+    suffix = RETRY_QUERY_SUFFIXES[(attempt - 2) % len(RETRY_QUERY_SUFFIXES)] if attempt > 1 else ""
+    queries = [f"{angle} {suffix}".strip() for angle in angles]
+    theme = normalize_label(
+        _strip_site_operators(angles[(max(1, attempt) - 1) % len(angles)]),
+        max_chars=MAX_SITE_QUERY_THEME_CHARS,
+    )
+    sites = " OR ".join(f"site:{site}" for site in FRAGRANCE_SOURCE_SITES)
+    queries.append(" ".join(part for part in (theme, suffix, sites) if part) if theme else "")
+    return [q for q in queries if q.strip()]
+
+
 def run_discovery_searches(user_id: int, profile_id: int, attempt: int = 1) -> list[dict]:
     """
-    Pipeline step 2. Fires both search angles and returns the combined results,
-    one per URL, with title and content cleaned and length-bounded. A retry
-    attempt asks SearXNG for the matching result page, because the profile (and
-    so both angles) is reused while the collection is unchanged and an identical
-    query would only repeat the pool that already failed.
+    Pipeline step 3 inputs. Fires the discovery queries (see discovery_queries)
+    and returns the combined results, one per URL, with title and content
+    cleaned and length-bounded. A retry attempt also asks SearXNG for the
+    matching result page.
     """
     pageno = max(1, attempt)
     profile = PreferenceProfile.objects.get(id=profile_id, user_id=user_id)
     combined: list[dict] = []
     seen_urls: set[str] = set()
-    for query in (profile.search_angle_1, profile.search_angle_2):
+    for query in discovery_queries(profile=profile, attempt=attempt):
         for result in searxng_search(query=query, num_results=DISCOVERY_RESULTS_PER_QUERY, pageno=pageno):
             url = result["url"]
             if url and url in seen_urls:
