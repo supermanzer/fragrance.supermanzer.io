@@ -48,16 +48,18 @@ fragrances.supermanzer.io/
 
 ## Recommendation pipeline
 
-One Celery task, six steps:
+One Celery task, run sequentially:
 
 ```
 monthly_fragrance_run(user_id)
   1. generate_preference_profile    LLM — reads Fragrance table → writes PreferenceProfile
-  2. run_discovery_searches          searches SearXNG × 2 angles
-  3. select_candidates               LLM — picks 5 from search results
-  4. verify_candidates               5 parallel searches + LLM verification
-  5. generate_email_content          LLM — rationale per pick + personalized intro
-  6. render_and_send_email           Django template → HTML; Gmail SMTP
+  2. run_discovery_searches          searches SearXNG × 2 angles, up to 10 results each
+  3. extract_fragrances              LLM — results → {name, house, result index}
+  4. build_candidate_pool            drops known/ungrounded/duplicate entries; fails the run if < 5 remain
+  5. select_candidates               LLM — ranks the pool by index: 5 picks plus backups
+  6. verify_candidates               one search per pick; failures take the next backup (LLM only if none left); ships 3-5
+  7. generate_email_content          LLM — rationale per pick + personalized intro
+  8. render_and_send_email           Django template → HTML email
 ```
 
 ---

@@ -148,7 +148,7 @@
         </template>
         <template v-else-if="isStaff">
           <p class="text-body-2 text-medium-emphasis mt-1">
-            Start a run to generate your first five fragrance picks, curated from your collection.
+            Start a run to generate your first set of up to five fragrance picks, curated from your collection.
           </p>
           <LapsedGate
             :locked="!staffAvailable"
@@ -574,8 +574,8 @@ const headerLine = computed(() => {
 
 const emptyLine = computed(() =>
   nextRunAt.value
-    ? `Your first five picks will arrive by email on ${formatNextRunDate(nextRunAt.value)}. They'll appear here too.`
-    : "Your first five picks will arrive by email on your monthly schedule. They'll appear here too.",
+    ? `Your first set of up to five picks will arrive by email on ${formatNextRunDate(nextRunAt.value)}. They'll appear here too.`
+    : "Your first set of up to five picks will arrive by email on your monthly schedule. They'll appear here too.",
 )
 
 const supportEmail = useSupportEmail()

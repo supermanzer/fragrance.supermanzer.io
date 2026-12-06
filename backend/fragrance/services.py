@@ -6,7 +6,6 @@ from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from datetime import timezone as dt_timezone
 from typing import Literal
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -22,6 +21,7 @@ from rest_framework.request import Request
 
 from .models import (
     FRAGRANCE_STATUSES,
+    MAX_COLLECTION_SIZE,
     BetaSignup,
     Fragrance,
     FragranceConfig,
@@ -32,6 +32,7 @@ from .models import (
     Subscription,
 )
 from .permissions import SubscriptionRequired
+from .slugs import has_identity, slugify_house, slugify_name
 
 
 logger = logging.getLogger(__name__)
@@ -231,13 +232,15 @@ def apply_recommendation_rating(recommendation: Recommendation, action: str) -> 
     1. FK check first: look up any Fragrance row already linked to *this*
        recommendation via source_recommendation. This is the authoritative,
        rename-proof answer to "has this recommendation already been rated" —
-       unlike a (user, name) lookup, it can't be defeated by the user renaming
+       unlike a (user, name, house) lookup, it can't be defeated by the user renaming
        the linked Fragrance row after the fact. If found: idempotent resubmission
        if the action matches, RatingConflict otherwise.
-    2. Only if nothing is linked yet, fall back to the (user, name) lookup, rather
+    2. Only if nothing is linked yet, fall back to the (user, name_slug,
+       house_slug) identity lookup -- same name from a different house is a
+       different fragrance and gets its own row -- rather
        than via get_or_create or the recommendation's own promoted_fragrance
        reverse accessor, because the row that needs protecting is keyed on
-       (user, name) and a different recommendation (same name, different run)
+       that identity and a different recommendation (same name, different run)
        can already own it. Branches on that row's source_recommendation:
 
        - No existing row: create one, linked to this recommendation.
@@ -255,7 +258,7 @@ def apply_recommendation_rating(recommendation: Recommendation, action: str) -> 
          un-rates the other one.
 
        This branch runs inside a nested transaction.atomic() savepoint with
-       select_for_update() on the (user, name) read, and catches IntegrityError
+       select_for_update() on the identity read, and catches IntegrityError
        on the create/claim writes. Two races are covered here, and both matter:
        select_for_update() serializes two concurrent requests that both find the
        same *unlinked* row (source_recommendation_id is None) so the second
@@ -267,8 +270,8 @@ def apply_recommendation_rating(recommendation: Recommendation, action: str) -> 
     Returns (fragrance, is_new_rating). is_new_rating is False only for the idempotent
     resubmission case (same recommendation, same action already recorded).
     Raises RatingConflict if a different action was already recorded for this
-    recommendation, or if the (user, name) row is already claimed by a different
-    recommendation — first rating for a given (user, name, recommendation) wins.
+    recommendation, or if the (user, name, house) row is already claimed by a different
+    recommendation — first rating for a given (user, name, house, recommendation) wins.
     """
     linked = Fragrance.objects.filter(
         user_id=recommendation.user_id, source_recommendation_id=recommendation.id
@@ -280,9 +283,16 @@ def apply_recommendation_rating(recommendation: Recommendation, action: str) -> 
 
     try:
         with transaction.atomic():
-            existing = Fragrance.objects.select_for_update().filter(
-                user=recommendation.user, name=recommendation.name
-            ).first()
+            existing = (
+                Fragrance.objects.select_for_update()
+                .filter(
+                    user=recommendation.user,
+                    name_slug=slugify_name(recommendation.name),
+                    house_slug=slugify_house(recommendation.house),
+                )
+                .order_by("id")
+                .first()
+            )
 
             if existing is None:
                 fragrance = Fragrance.objects.create(
@@ -498,19 +508,6 @@ def hash_signup_ip(*, ip: str) -> str:
     ).hexdigest()
 
 
-def http_url_or_empty(*, url: object) -> str:
-    """The URL if it is an absolute http(s) URL, else "": stops a `javascript:` or `data:` link from a search result reaching an href."""
-    if not isinstance(url, str):
-        return ""
-    try:
-        parts = urlsplit(url.strip())
-    except ValueError:
-        return ""
-    if parts.scheme.lower() in ("http", "https") and parts.netloc:
-        return url.strip()
-    return ""
-
-
 @transaction.atomic
 def import_collection_from_csv(user: User, file_obj: Iterable[str]) -> dict:
     """
@@ -521,7 +518,10 @@ def import_collection_from_csv(user: User, file_obj: Iterable[str]) -> dict:
 
     Returns {'created': int, 'updated': int, 'skipped': int}.
     Raises ValueError for structural problems (missing columns, empty file).
-    Row-level problems (empty name, invalid status) increment skipped silently.
+    Row-level problems (empty or symbol-only name, invalid status) increment
+    skipped silently. Raises ValueError (the whole import rolls back, the view
+    answers 400) if the import would take the collection over
+    MAX_COLLECTION_SIZE; updates to existing rows never count toward the cap.
     """
     reader = csv.DictReader(file_obj)
 
@@ -537,6 +537,7 @@ def import_collection_from_csv(user: User, file_obj: Iterable[str]) -> dict:
         )
 
     created = updated = skipped = 0
+    existing_count = Fragrance.objects.filter(user=user).count()
 
     for row in reader:
         row = {k.lower(): v for k, v in row.items()}
@@ -545,18 +546,27 @@ def import_collection_from_csv(user: User, file_obj: Iterable[str]) -> dict:
         house = row.get("house", "").strip().removeprefix("'")
         notes = row.get("notes", "").strip().removeprefix("'")
 
-        if not name or status is None:
+        if not name or status is None or not has_identity(name):
             skipped += 1
             continue
 
-        _, was_created = Fragrance.objects.update_or_create(
-            user=user,
-            name=name,
-            defaults={"house": house, "status": status, "notes": notes},
-        )
-        if was_created:
+        existing = _find_collection_row(user=user, name=name, house=house)
+        if existing is None:
+            if existing_count + created >= MAX_COLLECTION_SIZE:
+                raise ValueError(
+                    f"Import would take your collection over the {MAX_COLLECTION_SIZE} "
+                    f"fragrance limit (you have {existing_count}). Nothing was imported."
+                )
+            Fragrance.objects.create(
+                user=user, name=name, house=house, status=status, notes=notes
+            )
             created += 1
         else:
+            existing.name = name
+            existing.house = house
+            existing.status = status
+            existing.notes = notes
+            existing.save()
             updated += 1
 
     if created == 0 and updated == 0 and skipped == 0:
@@ -692,7 +702,7 @@ def quota_snapshot(*, user: User, subscription: Subscription | None) -> dict:
 
 
 def record_run_failure(
-    *, run_id: int, error_message: str, now: datetime | None = None
+    *, run_id: int, error_message: str, now: datetime | None = None, final: bool = False
 ) -> RunFailureOutcome:
     """
     The one place a run attempt is recorded as failed (the task's failure
@@ -700,8 +710,10 @@ def record_run_failure(
     fate under a row lock: "stopped" if access lapsed, "exhausted" if the
     retries are used up or the next retry would fall outside the quota period
     (the period anchors on triggered_at, the chain start), else "scheduled"
-    with next_retry_at = now + RUN_RETRY_INTERVAL. Idempotent: a run that is
-    no longer pending/running is left alone.
+    with next_retry_at = now + RUN_RETRY_INTERVAL. `final` marks a failure
+    another attempt cannot be relied on to fix: a chain that would have been
+    scheduled ends as "exhausted" instead. Idempotent: a run that is no longer
+    pending/running is left alone.
     """
     now = now or timezone.now()
     with transaction.atomic():
@@ -710,6 +722,8 @@ def record_run_failure(
             return "ignored"
         retry_at = now + RUN_RETRY_INTERVAL
         verdict = _retry_verdict(run=run, retry_at=retry_at)
+        if final and verdict == "scheduled":
+            verdict = "exhausted"
         run.status = "failed"
         run.error_message = error_message
         run.last_failed_at = now
@@ -1066,6 +1080,31 @@ def _evaluate_quota(
     return consumed, blocked, (max(frees_at) if frees_at else None)
 
 
+def _find_collection_row(user: User, name: str, house: str) -> Fragrance | None:
+    """
+    The user's Fragrance row for (name, house), or None.
+
+    Identity is (name_slug, house_slug). One compatibility rule is kept from
+    the old name-only key so a re-import can still fill in or correct a
+    house: when no row has this exact identity, a single row of the same name
+    whose house is blank/unknown (or when this row's house is blank) is
+    treated as the same fragrance. If that is ambiguous (several same-named
+    rows), a new row is created rather than guessing.
+    """
+    name_slug = slugify_name(name)
+    house_slug = slugify_house(house)
+    same_name = list(
+        Fragrance.objects.filter(user=user, name_slug=name_slug).order_by("id")
+    )
+    for row in same_name:
+        if slugify_house(row.house) == house_slug:
+            return row
+    wildcard = [
+        row for row in same_name if house_slug == "" or slugify_house(row.house) == ""
+    ]
+    return wildcard[0] if len(wildcard) == 1 and len(same_name) == 1 else None
+
+
 def _is_overdue_retry(*, run: RecommendationRun, now: datetime) -> bool:
     """A scheduled retry the sweep has left waiting longer than RETRY_OVERDUE_GRACE."""
     return run.next_retry_at is not None and run.next_retry_at < now - RETRY_OVERDUE_GRACE
@@ -1172,9 +1211,15 @@ def _resolve_after_race(
             return linked, False
         raise RatingConflict(existing_action=linked.status)
 
-    existing = Fragrance.objects.filter(
-        user=recommendation.user, name=recommendation.name
-    ).first()
+    existing = (
+        Fragrance.objects.filter(
+            user=recommendation.user,
+            name_slug=slugify_name(recommendation.name),
+            house_slug=slugify_house(recommendation.house),
+        )
+        .order_by("id")
+        .first()
+    )
     if existing is not None:
         raise RatingConflict(existing_action=existing.status)
 

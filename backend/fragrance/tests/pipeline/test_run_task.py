@@ -19,7 +19,7 @@ from fragrance.tasks import (
     send_recommendation_email,
 )
 from fragrance.tests.support.factories import active_subscription_for
-from fragrance.tests.support.llm_fakes import _echo_query_search, _ScriptedProvider
+from fragrance.tests.support.llm_fakes import _discovery_and_echo_search, _ScriptedProvider
 
 
 class MonthlyFragranceRunTests(TestCase):
@@ -57,7 +57,10 @@ class MonthlyFragranceRunTests(TestCase):
                     "search_angle_1": "niche oud",
                     "search_angle_2": "amber 2026",
                 },
-                "select_candidates": {"candidates": candidates},
+                "extract_fragrances": {
+                    "fragrances": [{**c, "result_index": 0} for c in candidates]
+                },
+                "select_candidates": {"indices": [0, 1, 2, 3, 4]},
                 "generate_email_content": {
                     "intro": "Welcome back, Dave.",
                     "rationales": [
@@ -73,7 +76,8 @@ class MonthlyFragranceRunTests(TestCase):
                 "fragrance.tasks.registry.build_provider", return_value=scripted
             ),
             patch(
-                "fragrance.search.searxng_search", side_effect=_echo_query_search
+                "fragrance.search.searxng_search",
+                side_effect=_discovery_and_echo_search,
             ),
             patch("fragrance.tasks.send_recommendation_email.delay") as mock_delay,
         ):
@@ -92,7 +96,12 @@ class MonthlyFragranceRunTests(TestCase):
         tool_names_called = [c["tool_name"] for c in scripted.calls]
         self.assertEqual(
             tool_names_called,
-            ["create_profile", "select_candidates", "generate_email_content"],
+            [
+                "create_profile",
+                "extract_fragrances",
+                "select_candidates",
+                "generate_email_content",
+            ],
         )
 
     def test_failure_path_no_active_ai_model_config_fails_run_with_clear_message(

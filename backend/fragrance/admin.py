@@ -394,7 +394,7 @@ class FragranceConfigAdmin(admin.ModelAdmin):
 
 @admin.register(Fragrance)
 class FragranceAdmin(admin.ModelAdmin):
-    pass
+    readonly_fields = ("name_slug", "house_slug")
 
 
 @admin.register(Plan)
@@ -542,7 +542,7 @@ class ProcessedPaymentAdmin(admin.ModelAdmin):
 
 @admin.register(Recommendation)
 class RecommendationAdmin(admin.ModelAdmin):
-    pass
+    readonly_fields = ("name_slug", "house_slug")
 
 
 @admin.register(RecommendationRun)

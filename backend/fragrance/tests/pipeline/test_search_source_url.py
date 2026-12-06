@@ -5,24 +5,25 @@ from unittest.mock import MagicMock, patch
 from django.contrib.auth.models import User
 from django.core import mail
 from django.test import TestCase
+from fragrance.grounding import source_url_or_empty
 from fragrance.models import FragranceConfig, PreferenceProfile, Recommendation, RecommendationRun
 from fragrance.search import verify_candidates
 from fragrance.serializers import RecommendationSerializer
-from fragrance.services import http_url_or_empty
 from fragrance.tasks import render_and_send_email
 
 
-class HttpUrlOrEmptyTests(TestCase):
+class SourceUrlOrEmptyTests(TestCase):
     def test_http_and_https_urls_pass_through(self) -> None:
         for url in ("http://fragrantica.com/x", "https://www.basenotes.net/a?b=1"):
-            self.assertEqual(http_url_or_empty(url=url), url)
+            self.assertEqual(source_url_or_empty(url=url), url)
 
     def test_other_schemes_and_malformed_values_become_empty(self) -> None:
         for url in (
             "javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,<b>x</b>", "ftp://x.org/a",
-            "//evil.example/x", "https:///nohost", "not a url", "", "http://[::1", None, 42,
+            "//evil.example/x", "https:///nohost", "http:evil", "https://good@evil.example/", "https://x.org/a b",
+            "https://x.org/" + "a" * 200, " https://x.org/a", "https://x.org/\u202e", "not a url", "", "http://[::1", None, 42,
         ):
-            self.assertEqual(http_url_or_empty(url=url), "", msg=repr(url))
+            self.assertEqual(source_url_or_empty(url=url), "", msg=repr(url))
 
 
 class VerifyCandidatesUrlTests(TestCase):

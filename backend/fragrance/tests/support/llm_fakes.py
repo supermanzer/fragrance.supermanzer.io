@@ -4,6 +4,8 @@
 import json
 from types import SimpleNamespace
 
+from fragrance.ai_providers.verification import DUMMY_DISCOVERY_RESULTS
+
 
 class _FakeProvider:
     """
@@ -109,6 +111,13 @@ def _echo_query_search(query: str, num_results: int = 5) -> list[dict]:
     return [{"title": query, "url": "https://fragrantica.com/x", "content": "c"}]
 
 
+def _discovery_and_echo_search(query: str, num_results: int = 5) -> list[dict]:
+    if "fragrance review" in query:
+        return _echo_query_search(query=query)
+    listed = ", ".join(f"Candidate {i}" for i in range(5))
+    return [{"title": listed, "url": f"https://example.com/{query[:3]}", "content": "c"}]
+
+
 _VALID_PROFILE_RESPONSE = {
     "loved_notes": "oud, amber",
     "liked_notes": "citrus",
@@ -121,9 +130,14 @@ _VALID_REPLACEMENT_RESPONSE = {"name": "Oud Wood", "house": "Tom Ford"}
 
 
 def _valid_candidates_response(count: int = 5) -> dict:
+    return {"indices": list(range(count))}
+
+
+def _valid_extraction_response() -> dict:
     return {
-        "candidates": [
-            {"name": f"Candidate {i}", "house": f"House {i}"} for i in range(count)
+        "fragrances": [
+            {"name": r["title"].split(" by ")[0], "house": "H", "result_index": i}
+            for i, r in enumerate(DUMMY_DISCOVERY_RESULTS)
         ]
     }
 

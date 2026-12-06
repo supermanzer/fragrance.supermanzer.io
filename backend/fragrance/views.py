@@ -24,7 +24,7 @@ from kombu.exceptions import OperationalError
 from rest_framework import generics, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.fields import DateTimeField as DRFDateTimeField
-from rest_framework.exceptions import NotFound, ParseError, Throttled
+from rest_framework.exceptions import APIException, NotFound, ParseError, Throttled
 from rest_framework.parsers import MultiPartParser
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -803,6 +803,12 @@ class FragranceConfigView(generics.RetrieveUpdateAPIView):
         return super().update(request, *args, **kwargs)
 
 
+class FragranceConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = 'A fragrance with this name and house is already in your collection.'
+    default_code = 'fragrance_conflict'
+
+
 class FragranceViewSet(viewsets.ModelViewSet):
     serializer_class = FragranceSerializer
     permission_classes = [HasActiveSubscriptionOrReadOnly]
@@ -815,7 +821,22 @@ class FragranceViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
+        self._save_or_conflict(serializer=serializer, user=self.request.user)
+
+    def perform_update(self, serializer):
+        self._save_or_conflict(serializer=serializer)
+
+    @staticmethod
+    def _save_or_conflict(serializer: FragranceSerializer, **extra: User) -> None:
+        # Backstop for the race the serializer's identity check cannot close
+        # (two concurrent writes of one identity): the unique constraint wins
+        # and the loser gets a 409, not a 500. The savepoint keeps the
+        # surrounding transaction usable.
+        try:
+            with transaction.atomic():
+                serializer.save(**extra)
+        except IntegrityError:
+            raise FragranceConflict()
 
 
 class ImportCollectionView(generics.GenericAPIView):

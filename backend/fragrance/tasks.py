@@ -34,7 +34,15 @@ from .ai_providers.registry import (
     MissingCredentialError,
     NoActiveAIModelConfigError,
 )
-from .llm import generate_email_content, generate_preference_profile, select_candidates
+from .candidate_pool import build_candidate_pool
+from .grounding import source_url_or_empty
+from .llm import (
+    DedupExhaustedError,
+    extract_fragrances,
+    generate_email_content,
+    generate_preference_profile,
+    select_candidates,
+)
 from .models import (
     BetaSignup,
     Fragrance,
@@ -61,7 +69,6 @@ from .services import (
     generate_beta_invite_token,
     generate_recommendation_token,
     get_or_create_fragrance_config,
-    http_url_or_empty,
     record_run_failure,
     stale_in_flight_runs,
     stale_pending_email_runs,
@@ -89,6 +96,14 @@ NON_RETRYABLE_CONFIG_EXCEPTIONS = (
     MissingCredentialError,
     EnumEnforcementUnsupportedError,
 )
+
+
+# Failures that end the retry chain at once. Dedup exhaustion means the model
+# kept answering with fragrances the user already has: more attempts would
+# mostly repeat the spend. Everything else, including a month's search yielding
+# too few new fragrances (InsufficientCandidatesError), gets the next-day retry,
+# when the search results can differ.
+FINAL_RUN_EXCEPTIONS = (DedupExhaustedError,)
 
 
 RATING_ACTIONS = ('own', 'like', 'dislike')
@@ -130,14 +145,14 @@ STRIPE_HANDLED_EVENT_TYPES = {
 STRIPE_UNSETTLED_RETRY_COUNTDOWNS = (30, 60, 120)
 
 
-def fail_run_and_notify(*, run_id: int, error_message: str) -> RunFailureOutcome:
+def fail_run_and_notify(*, run_id: int, error_message: str, final: bool = False) -> RunFailureOutcome:
     """
     Every run-attempt failure goes through here: records it (which decides the
     retry chain's fate, see services.record_run_failure) and queues the
     notifications that outcome calls for. Queuing never raises: this runs in
     failure branches that must not mask the original error.
     """
-    outcome = record_run_failure(run_id=run_id, error_message=error_message)
+    outcome = record_run_failure(run_id=run_id, error_message=error_message, final=final)
     _enqueue_failure_notices(run_id=run_id, outcome=outcome)
     return outcome
 
@@ -197,7 +212,7 @@ def monthly_fragrance_run(
         # (Unknown) here too, but ty doesn't flag this specific pair of
         # assignments as invalid-assignment as it does on the create() path
         # a few lines up -- an inference-order quirk, not a real difference.
-        run = RecommendationRun.objects.get(id=run_id)  # ty: ignore[unresolved-attribute]
+        run = RecommendationRun.objects.get(id=run_id, user_id=user_id)  # ty: ignore[unresolved-attribute]
         if run.status not in ('pending', 'running'):
             # A late in-memory Celery retry (or a duplicate delivery) for a
             # row that was reaped into the retry chain meanwhile: the chain
@@ -214,7 +229,7 @@ def monthly_fragrance_run(
         run.error_message = ''
         run.save(update_fields=['status', 'error_message'])
         # Wipe any picks from a previous attempt so retries start clean.
-        Recommendation.objects.filter(run=run).delete()  # ty: ignore[unresolved-attribute]
+        Recommendation.objects.filter(user_id=user_id, run=run).delete()  # ty: ignore[unresolved-attribute]
     try:
         # Resolved once per run, not once per call: a run must not straddle two
         # providers if an admin flips AIModelConfig.is_active mid-run. Resolved
@@ -230,10 +245,12 @@ def monthly_fragrance_run(
 
         profile = _resolve_profile(user_id=user_id, run_id=run.id, provider=provider)  # ty: ignore[unresolved-attribute]
         results = run_discovery_searches(user_id=user_id, profile_id=profile.id)  # ty: ignore[unresolved-attribute]
-        candidates = select_candidates(
+        entries = extract_fragrances(search_results=results, provider=provider)
+        pool = build_candidate_pool(user_id=user_id, entries=entries, search_results=results)
+        candidates, backups = select_candidates(
             user_id=user_id,
             profile_id=profile.id,  # ty: ignore[unresolved-attribute]
-            search_results=results,
+            pool=pool,
             provider=provider,
         )
         picks = verify_candidates(
@@ -242,6 +259,7 @@ def monthly_fragrance_run(
             candidates=candidates,
             profile=profile,
             provider=provider,
+            backups=backups,
         )
         generate_email_content(run_id=run.id, verified_picks=picks, provider=provider)  # ty: ignore[unresolved-attribute]
         run.status = 'done'  # ty: ignore[invalid-assignment]
@@ -256,7 +274,7 @@ def monthly_fragrance_run(
         return
     except Exception as exc:
         # Every failure is recorded on the run (which schedules the next
-        # chain attempt); the message that lands in run.error_message (served
+        # chain attempt, or ends the chain for FINAL_RUN_EXCEPTIONS); the message that lands in run.error_message (served
         # to the frontend via the authenticated /runs/ API) is sanitized: a raw
         # str(exc) on an OpenAI/Anthropic SDK APIError can otherwise carry a
         # vendor-masked key fragment.
@@ -268,7 +286,11 @@ def monthly_fragrance_run(
             isinstance(exc, NON_RETRYABLE_CONFIG_EXCEPTIONS), sanitize_sdk_error_message(exc=exc),
             exc_info=sanitized_exc_info(exc=exc),
         )
-        fail_run_and_notify(run_id=run.id, error_message=sanitize_sdk_error_message(exc))  # ty: ignore[unresolved-attribute]
+        fail_run_and_notify(
+            run_id=run.id,  # ty: ignore[unresolved-attribute]
+            error_message=sanitize_sdk_error_message(exc=exc),
+            final=isinstance(exc, FINAL_RUN_EXCEPTIONS),
+        )
         _raise_sanitized(exc=exc)
 
 
@@ -459,7 +481,7 @@ def render_and_send_email(user_id: int, run_id: int) -> None:
     # query or a parallel context structure. Only 'confirmed' picks are rated from the
     # email — 'replaced' picks are never shown, so they get no tokens.
     for pick in run.picks.all():
-        pick.search_source_url = http_url_or_empty(url=pick.search_source_url)
+        pick.search_source_url = source_url_or_empty(url=pick.search_source_url)
         if pick.status != 'confirmed':
             continue
         for rating_action in RATING_ACTIONS:

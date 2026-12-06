@@ -1,6 +1,6 @@
 """
-Conformance harness for a single (family, model_id) pair: issues all four real
-pipeline schema shapes (profile, candidates, replacement, email-content-with-enum)
+Conformance harness for a single (family, model_id) pair: issues all five real
+pipeline schema shapes (profile, extraction, candidates, replacement, email-content-with-enum)
 against it and validates each response structurally, including the enum
 constraint on email-content — the one call where a wrong/hallucinated name
 would silently corrupt a RecommendationRun if enum weren't actually
@@ -27,7 +27,7 @@ from fragrance.models import AI_PROVIDER_FAMILIES, AIModelConfig
 
 class Command(BaseCommand):
     help = (
-        "Conformance harness: issues all four pipeline schema shapes against a "
+        "Conformance harness: issues all five pipeline schema shapes against a "
         "(family, model_id) pair and validates each response, including the "
         "enum constraint on email-content. Makes real API calls."
     )

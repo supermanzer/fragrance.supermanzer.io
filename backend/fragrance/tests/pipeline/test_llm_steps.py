@@ -95,7 +95,11 @@ class GenerateEmailContentTests(TestCase):
 
         rec1.refresh_from_db()
         self.assertEqual(rec1.rationale, "")
+        # Slugs, not raw pick names, are what gets logged.
         self.assertTrue(
+            any("aventus" in message for message in logs.output)
+        )
+        self.assertFalse(
             any("Aventus" in message for message in logs.output)
         )
 
@@ -119,46 +123,57 @@ class CandidateCountValidationTests(TestCase):
             search_angle_1="x",
             search_angle_2="y",
         )
+        self.pool = [
+            {"name": f"Candidate {i}", "house": "H", "source_url": "", "source_count": 1, "excerpt": ""}
+            for i in range(7)
+        ]
 
-    def test_four_candidates_rejected(self) -> None:
-        provider = _FakeProvider(
-            response={"candidates": [{"name": "A", "house": "H"}] * 4}
-        )
-        with self.assertRaises(CandidateCountError):
-            select_candidates(
-                user_id=self.user.id,
-                profile_id=self.profile.id,
-                search_results="",
-                provider=provider,
-            )
-
-    def test_six_candidates_rejected(self) -> None:
-        provider = _FakeProvider(
-            response={"candidates": [{"name": "A", "house": "H"}] * 6}
-        )
-        with self.assertRaises(CandidateCountError):
-            select_candidates(
-                user_id=self.user.id,
-                profile_id=self.profile.id,
-                search_results="",
-                provider=provider,
-            )
-
-    def test_exactly_five_candidates_accepted(self) -> None:
-        provider = _FakeProvider(
-            response={
-                "candidates": [
-                    {"name": f"Candidate {i}", "house": "H"} for i in range(5)
-                ]
-            }
-        )
-        result = select_candidates(
+    def _select(self, indices: object) -> tuple[list[dict], list[dict]]:
+        return select_candidates(
             user_id=self.user.id,
             profile_id=self.profile.id,
-            search_results="",
-            provider=provider,
+            pool=self.pool,
+            provider=_FakeProvider(response={"indices": indices}),
         )
-        self.assertEqual(len(result), 5)
+
+    def test_four_indices_rejected(self) -> None:
+        with self.assertRaises(CandidateCountError):
+            self._select([0, 1, 2, 3])
+
+    def test_unusable_picks_rejected(self) -> None:
+        for bad in (
+            [0, 1, 2, 3, 3],
+            [0, 1, 2, 3, 7],
+            [0, 1, 2, 3, -1],
+            [0, 1, 2, 3, "4"],
+            [0, True, 2, 3, 4],
+            [0, 1, 2, 3, 4.0],
+            "01234",
+            None,
+        ):
+            with self.subTest(bad=bad), self.assertRaises(CandidateCountError):
+                self._select(bad)
+
+    def test_valid_indices_map_to_pool_entries_in_ranked_order(self) -> None:
+        picks, backups = self._select([6, 4, 3, 2, 1, 5])
+        self.assertEqual([p["name"] for p in picks], [f"Candidate {i}" for i in (6, 4, 3, 2, 1)])
+        self.assertEqual([b["name"] for b in backups], ["Candidate 5", "Candidate 0"])
+
+    def test_unusable_backups_are_skipped_not_fatal(self) -> None:
+        with self.assertLogs("fragrance.llm", level="WARNING"):
+            picks, backups = self._select([0, 1, 2, 3, 4, 4, 99, "x", 6])
+        self.assertEqual(len(picks), 5)
+        self.assertEqual([b["name"] for b in backups], ["Candidate 6", "Candidate 5"])
+
+    def test_another_users_profile_is_not_readable(self) -> None:
+        other = User.objects.create_user(username="frank", password="x")
+        with self.assertRaises(PreferenceProfile.DoesNotExist):
+            select_candidates(
+                user_id=other.id,
+                profile_id=self.profile.id,
+                pool=self.pool,
+                provider=_FakeProvider(response={"indices": [0, 1, 2, 3, 4]}),
+            )
 
     def test_select_replacement_missing_field_rejected(self) -> None:
         provider = _FakeProvider(response={"name": "Only Has A Name"})
@@ -166,7 +181,7 @@ class CandidateCountValidationTests(TestCase):
             select_replacement(
                 user_id=self.user.id,
                 failed_candidate={"name": "Failed", "house": "Nowhere"},
-                search_results="",
+                search_results=[{"title": "t", "url": "", "content": "c"}],
                 profile=self.profile,
                 provider=provider,
             )
