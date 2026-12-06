@@ -7,11 +7,13 @@ settings.SEARXNG_URL — the URL is shared infrastructure, not per-user config.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 import requests
 from django.conf import settings
 
 from .ai_providers.base import StructuredLLMProvider, StructuredOutputError
+from .deadline import check_deadline
 from .dedup import batch_known, build_known_fragrances, normalize_label, partition_candidates
 from .grounding import source_url_or_empty
 from .models import PreferenceProfile, Recommendation
@@ -42,6 +44,7 @@ def sanitize_query(query: str) -> str:
 
 
 def searxng_search(query: str, num_results: int = 5) -> list[dict]:
+    check_deadline()
     resp = requests.get(
         url=f"{settings.SEARXNG_URL}/search",
         params={"q": sanitize_query(query=query), "format": "json", "categories": "general"},
@@ -141,9 +144,12 @@ def verify_candidates(
 
     # Keyed by position, not name: two same-named candidates from different
     # houses are legitimate and must not share (or overwrite) one future.
+    check_deadline()
     with ThreadPoolExecutor(max_workers=2) as executor:
+        # A copy of the context per task so the worker threads see the run deadline.
         futures = [
             executor.submit(
+                copy_context().run,
                 searxng_search,
                 query=f"{c['name']} fragrance review site:fragrantica.com OR site:basenotes.net",
             )
@@ -200,6 +206,7 @@ def verify_candidates(
             batch = [*candidates, *replacements]
             replacement = _next_backup(user_id=user_id, backups=remaining_backups, batch=batch)
             if replacement is None:
+                check_deadline()
                 try:
                     replacement = select_replacement(
                         user_id=user_id,

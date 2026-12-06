@@ -19,6 +19,13 @@ from .ai_providers.registry import (
     NoActiveAIModelConfigError,
 )
 from .candidate_pool import InsufficientCandidatesError, build_candidate_pool
+from .deadline import (
+    DeadlineProvider,
+    check_deadline,
+    clear_deadline,
+    deadline_passed,
+    start_deadline,
+)
 from .llm import (
     DedupExhaustedError,
     extract_fragrances,
@@ -31,6 +38,8 @@ from .search import run_discovery_searches, verify_candidates
 from .services import generate_recommendation_token
 
 RATING_ACTIONS = ('own', 'like', 'dislike')
+
+RUN_TIMEOUT_MESSAGE = "Run took too long and was stopped."
 
 # Configuration errors: retrying on the same backoff as transient
 # network/API errors cannot fix a missing AIModelConfig row, a missing API
@@ -161,6 +170,11 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
         run.save(update_fields=['status', 'error_message'])
         # Wipe any picks from a previous attempt so retries start clean.
         Recommendation.objects.filter(user_id=user_id, run=run).delete()
+    # The Anthropic and OpenAI SDKs retry on any Exception, so an exception
+    # injected from outside (a Celery soft limit) can be absorbed inside a call;
+    # this monotonic deadline, checked between steps and before every model and
+    # search call, is what actually stops an over-long attempt.
+    start_deadline()
     try:
         # Resolved once per run, not once per call: a run must not straddle two
         # providers if an admin flips AIModelConfig.is_active mid-run. Resolved
@@ -169,14 +183,18 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
         # the email-content call) lands in run.error_message via the except
         # block below, instead of raising before the run row is even 'running'.
         config = registry.get_active_config(enum_required=True)
-        provider = registry.build_provider(config=config)
+        provider = DeadlineProvider(provider=registry.build_provider(config=config))
         run.provider_family = config.family
         run.provider_model_id = config.model_id
         run.save(update_fields=['provider_family', 'provider_model_id'])
 
+        check_deadline()
         profile = _resolve_profile(user_id=user_id, run_id=run.id, provider=provider)
+        check_deadline()
         results = run_discovery_searches(user_id=user_id, profile_id=profile.id)
+        check_deadline()
         entries = extract_fragrances(search_results=results, provider=provider)
+        check_deadline()
         pool = build_candidate_pool(user_id=user_id, entries=entries, search_results=results)
         candidates, backups = select_candidates(
             user_id=user_id,
@@ -184,6 +202,7 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
             pool=pool,
             provider=provider,
         )
+        check_deadline()
         picks = verify_candidates(
             user_id=user_id,
             run_id=run.id,
@@ -192,7 +211,9 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
             provider=provider,
             backups=backups,
         )
+        check_deadline()
         generate_email_content(run_id=run.id, verified_picks=picks, provider=provider)
+        check_deadline()
         run.status = 'done'
         run.email_status = 'pending'
         run.save(update_fields=['status', 'email_status'])
@@ -209,7 +230,9 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
         is_final_attempt = self.request.retries >= self.max_retries
         if is_config_error or is_final_attempt:
             run.status = 'failed'
-            run.error_message = sanitize_sdk_error_message(exc)
+            # An error after the deadline is the overrun surfacing (the SDK gave
+            # up, or the check raised), so it is recorded as the timeout.
+            run.error_message = RUN_TIMEOUT_MESSAGE if deadline_passed() else sanitize_sdk_error_message(exc)
             run.save(update_fields=['status', 'error_message'])
             raise
         # Scheduled runs arrive without run_id; passing it makes the retry reuse
@@ -221,3 +244,5 @@ def monthly_fragrance_run(self: 'monthly_fragrance_run', user_id: int, run_id: i
             args=[],
             kwargs={'user_id': user_id, 'run_id': run.id},
         )
+    finally:
+        clear_deadline()
