@@ -41,6 +41,7 @@ from .services import (
     price_change_recipients,
     send_price_change_notice,
 )
+from .slugs import is_disambiguated_slug, slugify_house, slugify_name
 
 # Register your models here.
 
@@ -392,8 +393,44 @@ class FragranceConfigAdmin(admin.ModelAdmin):
         super().save_model(request, obj, form, change)
 
 
+class FragranceAdminForm(forms.ModelForm):
+    """
+    The identity constraint covers name_slug/house_slug, which are not editable and so are
+    excluded from Django's constraint validation: an edit into an existing identity would reach
+    the database and surface as a 500. Derive the slugs the way save() will and check them here.
+    """
+
+    class Meta:
+        model = Fragrance
+        fields = "__all__"
+
+    def clean(self) -> dict:
+        cleaned_data = super().clean()
+        user = cleaned_data.get("user")
+        name = cleaned_data.get("name")
+        house = cleaned_data.get("house")
+        if user is None or name is None or house is None:
+            return cleaned_data
+        name_slug = slugify_name(name)
+        stored_slug = self.instance.name_slug
+        if self.instance.pk is not None and is_disambiguated_slug(
+            stored_slug=stored_slug, name_slug=name_slug, pk=self.instance.pk
+        ):
+            name_slug = stored_slug  # save() keeps a "-dup<pk>" suffix
+        clash = Fragrance.objects.filter(
+            user=user, name_slug=name_slug, house_slug=slugify_house(house)
+        ).exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise forms.ValidationError(
+                "This user already has a fragrance with this name and house "
+                "(names are compared ignoring case, accents and punctuation)."
+            )
+        return cleaned_data
+
+
 @admin.register(Fragrance)
 class FragranceAdmin(admin.ModelAdmin):
+    form = FragranceAdminForm
     readonly_fields = ("name_slug", "house_slug")
 
 
