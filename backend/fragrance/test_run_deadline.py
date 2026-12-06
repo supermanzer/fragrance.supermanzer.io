@@ -104,7 +104,7 @@ class DeadlineHelperTests(SimpleTestCase):
 class DeadlineThreadContextTests(TestCase):
     def setUp(self) -> None:
         self.user = User.objects.create_user(username="dave", password="x")
-        self.run = RecommendationRun.objects.create(user=self.user, status="running")
+        self.run_row = RecommendationRun.objects.create(user=self.user, status="running")
         self.addCleanup(clear_deadline)
 
     def test_worker_threads_of_verification_see_the_run_deadline(self) -> None:
@@ -121,7 +121,7 @@ class DeadlineThreadContextTests(TestCase):
         ):
             verify_candidates(
                 user_id=self.user.id,
-                run_id=self.run.id,
+                run_id=self.run_row.id,
                 candidates=[{"name": "A", "house": "H"}],
                 profile=PreferenceProfile(),
                 provider=_FakeProvider(response={}),

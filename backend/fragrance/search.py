@@ -6,6 +6,8 @@ settings.SEARXNG_URL — the URL is shared infrastructure, not per-user config.
 """
 
 import logging
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
@@ -36,6 +38,12 @@ MAX_QUERY_CHARS = 400
 # ("!!g" redirects to another site), ":lang" and "<timeout".
 _QUERY_COMMAND_PREFIXES = ("!", ":", "<")
 
+# The third discovery query targets fragrance reference sites, because the
+# general results are mostly SEO listicles. No freshness filter: old
+# fragrances are welcome.
+FRAGRANCE_SOURCE_SITES = ("fragrantica.com", "basenotes.net", "parfumo.com")
+MAX_SITE_QUERY_THEME_CHARS = 200
+
 
 def sanitize_query(query: str) -> str:
     """Queries contain web- and model-derived text; drops SearXNG command words."""
@@ -43,8 +51,13 @@ def sanitize_query(query: str) -> str:
     return " ".join(w for w in words if not w.startswith(_QUERY_COMMAND_PREFIXES))
 
 
+def _engine_label(name: object) -> str:
+    return normalize_label(str(name), max_chars=40)
+
+
 def searxng_search(query: str, num_results: int = 5) -> list[dict]:
     check_deadline()
+    started = time.perf_counter()
     resp = requests.get(
         url=f"{settings.SEARXNG_URL}/search",
         params={"q": sanitize_query(query=query), "format": "json", "categories": "general"},
@@ -52,18 +65,49 @@ def searxng_search(query: str, num_results: int = 5) -> list[dict]:
         timeout=30,
         allow_redirects=False,
     )
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    if not resp.ok or 300 <= resp.status_code < 400:
+        logger.warning("searxng search failed: status=%s elapsed_ms=%s", resp.status_code, elapsed_ms)
     resp.raise_for_status()
     if 300 <= resp.status_code < 400:
         raise requests.HTTPError(f"SearXNG answered with a redirect ({resp.status_code}).")
-    results = resp.json().get("results", [])[:num_results]
+    payload = resp.json()
+    all_results = payload.get("results", [])
+    _log_search_diagnostics(
+        payload=payload, results=all_results, status=resp.status_code, elapsed_ms=elapsed_ms
+    )
     return [
         {
             "title": r.get("title", ""),
             "url": r.get("url", ""),
             "content": r.get("content", ""),
         }
-        for r in results
+        for r in all_results[:num_results]
     ]
+
+
+def _log_search_diagnostics(*, payload: dict, results: list[dict], status: int, elapsed_ms: int) -> None:
+    """
+    One line per search: how many results, which engines produced them, which
+    did not answer. Deliberately carries no query text and no result URLs or
+    titles: the query is built from the user's taste data.
+    """
+    engines: Counter[str] = Counter()
+    for result in results:
+        for name in result.get("engines") or []:
+            engines[_engine_label(name)] += 1
+    unresponsive = sorted(
+        f"{_engine_label(entry[0])}:{normalize_label(str(entry[1]), max_chars=40)}"
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2
+        else _engine_label(entry)
+        for entry in payload.get("unresponsive_engines") or []
+    )
+    level = logging.WARNING if len(results) == 0 or len(engines) <= 1 else logging.INFO
+    logger.log(
+        level,
+        "searxng search: status=%s results=%d engines=%s unresponsive=%s elapsed_ms=%d",
+        status, len(results), dict(sorted(engines.items())), unresponsive, elapsed_ms,
+    )
 
 
 def _bounded_result(result: dict) -> dict:
@@ -75,15 +119,36 @@ def _bounded_result(result: dict) -> dict:
     }
 
 
+def _strip_site_operators(text: str) -> str:
+    """Model-derived angle text must not add or override the `site:` filter of the source query."""
+    return " ".join(w for w in text.split() if not w.lower().startswith("site:"))
+
+
+def discovery_queries(*, profile: PreferenceProfile) -> list[str]:
+    """
+    The discovery queries: both search angles as written, then a third aimed at
+    fragrance reference sites, built from the first angle's theme.
+    """
+    angles = [profile.search_angle_1, profile.search_angle_2]
+    theme = normalize_label(
+        _strip_site_operators(angles[0]),
+        max_chars=MAX_SITE_QUERY_THEME_CHARS,
+    )
+    sites = " OR ".join(f"site:{site}" for site in FRAGRANCE_SOURCE_SITES)
+    queries = [*angles, f"{theme} {sites}" if theme else ""]
+    return [q for q in queries if q.strip()]
+
+
 def run_discovery_searches(user_id: int, profile_id: int) -> list[dict]:
     """
-    Pipeline step 2. Fires both search angles and returns the combined results,
-    one per URL, with title and content cleaned and length-bounded.
+    Pipeline step 2. Fires the discovery queries (see discovery_queries) and
+    returns the combined results, one per URL, with title and content cleaned
+    and length-bounded.
     """
     profile = PreferenceProfile.objects.get(id=profile_id, user_id=user_id)
     combined: list[dict] = []
     seen_urls: set[str] = set()
-    for query in (profile.search_angle_1, profile.search_angle_2):
+    for query in discovery_queries(profile=profile):
         for result in searxng_search(query=query, num_results=DISCOVERY_RESULTS_PER_QUERY):
             url = result["url"]
             if url and url in seen_urls:
