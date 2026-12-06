@@ -644,7 +644,7 @@ class ScheduledRunRetryTests(TestCase):
         )
         self.provider = provider
 
-        def search(query: str, num_results: int = 5) -> list[dict]:
+        def search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
             return [_result(title=query)] if "fragrance review" in query else _results(*_NEW[:5])
 
         with (
@@ -736,7 +736,7 @@ class ShortfallAfterVerificationTests(TestCase):
     def _run(self, provider: _ToolProvider, misses: int, found: str = "") -> RecommendationRun:
         missed = self.NAMES[:misses]
 
-        def search(query: str, num_results: int = 5) -> list[dict]:
+        def search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
             if "fragrance review" not in query:
                 return _results(*_NEW[:5])
             if any(query.startswith(name) for name in missed):
@@ -1041,7 +1041,7 @@ class PrefilterPipelineTests(TestCase):
         )
 
     def _run(self, provider: _ToolProvider, pairs: list[tuple[str, str]]) -> None:
-        def search(query: str, num_results: int = 5) -> list[dict]:
+        def search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
             if "fragrance review" in query:
                 return [_result(title=query)]
             return _results(*pairs)

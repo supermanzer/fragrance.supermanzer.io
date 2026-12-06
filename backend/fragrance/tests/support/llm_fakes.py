@@ -103,7 +103,7 @@ class _ScriptedProviderWithErrors:
         return value
 
 
-def _echo_query_search(query: str, num_results: int = 5) -> list[dict]:
+def _echo_query_search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
     # verify_candidates title-matches on candidate name-in-title; embedding the
     # query (which always starts with the candidate name) in the fake title
     # guarantees every candidate is 'confirmed' without exercising the
@@ -111,7 +111,7 @@ def _echo_query_search(query: str, num_results: int = 5) -> list[dict]:
     return [{"title": query, "url": "https://fragrantica.com/x", "content": "c"}]
 
 
-def _discovery_and_echo_search(query: str, num_results: int = 5) -> list[dict]:
+def _discovery_and_echo_search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
     if "fragrance review" in query:
         return _echo_query_search(query=query)
     listed = ", ".join(f"Candidate {i}" for i in range(5))

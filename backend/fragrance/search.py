@@ -7,11 +7,13 @@ settings.SEARXNG_URL — the URL is shared infrastructure, not per-user config.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 import requests
 from django.conf import settings
 
 from .ai_providers.base import StructuredLLMProvider, StructuredOutputError
+from .deadline import check_deadline
 from .dedup import batch_known, build_known_fragrances, normalize_label, partition_candidates
 from .grounding import source_url_or_empty
 from .models import PreferenceProfile, Recommendation
@@ -41,10 +43,14 @@ def sanitize_query(query: str) -> str:
     return " ".join(w for w in words if not w.startswith(_QUERY_COMMAND_PREFIXES))
 
 
-def searxng_search(query: str, num_results: int = 5) -> list[dict]:
+def searxng_search(query: str, num_results: int = 5, pageno: int = 1) -> list[dict]:
+    check_deadline()
+    params = {"q": sanitize_query(query=query), "format": "json", "categories": "general"}
+    if pageno > 1:
+        params["pageno"] = str(pageno)
     resp = requests.get(
         url=f"{settings.SEARXNG_URL}/search",
-        params={"q": sanitize_query(query=query), "format": "json", "categories": "general"},
+        params=params,
         headers={"X-Real-IP": "127.0.0.1"},
         timeout=30,
         allow_redirects=False,
@@ -72,16 +78,20 @@ def _bounded_result(result: dict) -> dict:
     }
 
 
-def run_discovery_searches(user_id: int, profile_id: int) -> list[dict]:
+def run_discovery_searches(user_id: int, profile_id: int, attempt: int = 1) -> list[dict]:
     """
     Pipeline step 2. Fires both search angles and returns the combined results,
-    one per URL, with title and content cleaned and length-bounded.
+    one per URL, with title and content cleaned and length-bounded. A retry
+    attempt asks SearXNG for the matching result page, because the profile (and
+    so both angles) is reused while the collection is unchanged and an identical
+    query would only repeat the pool that already failed.
     """
+    pageno = max(1, attempt)
     profile = PreferenceProfile.objects.get(id=profile_id, user_id=user_id)
     combined: list[dict] = []
     seen_urls: set[str] = set()
     for query in (profile.search_angle_1, profile.search_angle_2):
-        for result in searxng_search(query=query, num_results=DISCOVERY_RESULTS_PER_QUERY):
+        for result in searxng_search(query=query, num_results=DISCOVERY_RESULTS_PER_QUERY, pageno=pageno):
             url = result["url"]
             if url and url in seen_urls:
                 continue
@@ -141,9 +151,12 @@ def verify_candidates(
 
     # Keyed by position, not name: two same-named candidates from different
     # houses are legitimate and must not share (or overwrite) one future.
+    check_deadline()
     with ThreadPoolExecutor(max_workers=2) as executor:
+        # A copy of the context per task so the worker threads see the run deadline.
         futures = [
             executor.submit(
+                copy_context().run,
                 searxng_search,
                 query=f"{c['name']} fragrance review site:fragrantica.com OR site:basenotes.net",
             )
@@ -200,6 +213,7 @@ def verify_candidates(
             batch = [*candidates, *replacements]
             replacement = _next_backup(user_id=user_id, backups=remaining_backups, batch=batch)
             if replacement is None:
+                check_deadline()
                 try:
                     replacement = select_replacement(
                         user_id=user_id,

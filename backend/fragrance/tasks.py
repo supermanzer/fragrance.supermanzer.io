@@ -35,6 +35,14 @@ from .ai_providers.registry import (
     NoActiveAIModelConfigError,
 )
 from .candidate_pool import build_candidate_pool
+from .deadline import (
+    RUN_SOFT_TIME_LIMIT,
+    DeadlineProvider,
+    check_deadline,
+    clear_deadline,
+    deadline_passed,
+    start_deadline,
+)
 from .grounding import source_url_or_empty
 from .llm import (
     DedupExhaustedError,
@@ -171,7 +179,7 @@ def flush_expired_jwt_tokens() -> None:
 # max_retries=0: one internal try per chain attempt. Every failure is recorded
 # on the run and re-enters the daily retry chain (retry_failed_runs), so Celery's
 # own retries would only multiply LLM spend (attempts x tries) for the same month.
-@shared_task(bind=True, max_retries=0, soft_time_limit=1200, time_limit=1500)
+@shared_task(bind=True, max_retries=0, soft_time_limit=RUN_SOFT_TIME_LIMIT, time_limit=1500)
 def monthly_fragrance_run(
     self: 'monthly_fragrance_run', user_id: int, run_id: int | None = None, attempt: int | None = None
 ) -> None:
@@ -230,6 +238,9 @@ def monthly_fragrance_run(
         run.save(update_fields=['status', 'error_message'])
         # Wipe any picks from a previous attempt so retries start clean.
         Recommendation.objects.filter(user_id=user_id, run=run).delete()  # ty: ignore[unresolved-attribute]
+    # The SDKs retry on any Exception and so absorb Celery's soft-limit signal;
+    # this monotonic deadline is what actually stops an over-long run.
+    start_deadline()
     try:
         # Resolved once per run, not once per call: a run must not straddle two
         # providers if an admin flips AIModelConfig.is_active mid-run. Resolved
@@ -238,14 +249,18 @@ def monthly_fragrance_run(
         # the email-content call) lands in run.error_message via the except
         # block below, instead of raising before the run row is even 'running'.
         config = registry.get_active_config(enum_required=True)
-        provider = registry.build_provider(config=config)
+        provider = DeadlineProvider(provider=registry.build_provider(config=config))
         run.provider_family = config.family
         run.provider_model_id = config.model_id
         run.save(update_fields=['provider_family', 'provider_model_id'])
 
+        check_deadline()
         profile = _resolve_profile(user_id=user_id, run_id=run.id, provider=provider)  # ty: ignore[unresolved-attribute]
-        results = run_discovery_searches(user_id=user_id, profile_id=profile.id)  # ty: ignore[unresolved-attribute]
+        check_deadline()
+        results = run_discovery_searches(user_id=user_id, profile_id=profile.id, attempt=run.attempt)  # ty: ignore[unresolved-attribute, invalid-argument-type]
+        check_deadline()
         entries = extract_fragrances(search_results=results, provider=provider)
+        check_deadline()
         pool = build_candidate_pool(user_id=user_id, entries=entries, search_results=results)
         candidates, backups = select_candidates(
             user_id=user_id,
@@ -253,6 +268,7 @@ def monthly_fragrance_run(
             pool=pool,
             provider=provider,
         )
+        check_deadline()
         picks = verify_candidates(
             user_id=user_id,
             run_id=run.id,  # ty: ignore[unresolved-attribute]
@@ -261,7 +277,9 @@ def monthly_fragrance_run(
             provider=provider,
             backups=backups,
         )
+        check_deadline()
         generate_email_content(run_id=run.id, verified_picks=picks, provider=provider)  # ty: ignore[unresolved-attribute]
+        check_deadline()
         run.status = 'done'  # ty: ignore[invalid-assignment]
         run.email_status = 'pending'  # ty: ignore[invalid-assignment]
         run.save(update_fields=['status', 'email_status'])
@@ -273,6 +291,12 @@ def monthly_fragrance_run(
         logger.exception("run %s for user %s exceeded its soft time limit", run.id, user_id)  # ty: ignore[unresolved-attribute]
         return
     except Exception as exc:
+        if deadline_passed():
+            # An SDK error (or retry exhaustion) after the deadline is the
+            # overrun surfacing, not a separate failure worth its own message.
+            fail_run_and_notify(run_id=run.id, error_message=STALE_RUN_TIMEOUT_MESSAGE)  # ty: ignore[unresolved-attribute]
+            logger.exception("run %s for user %s failed past its deadline", run.id, user_id)  # ty: ignore[unresolved-attribute]
+            return
         # Every failure is recorded on the run (which schedules the next
         # chain attempt, or ends the chain for FINAL_RUN_EXCEPTIONS); the message that lands in run.error_message (served
         # to the frontend via the authenticated /runs/ API) is sanitized: a raw
@@ -292,6 +316,8 @@ def monthly_fragrance_run(
             final=isinstance(exc, FINAL_RUN_EXCEPTIONS),
         )
         _raise_sanitized(exc=exc)
+    finally:
+        clear_deadline()
 
 
 # soft 300 / hard 330: one attempt may be 2-3 background Stripe calls (~84s
