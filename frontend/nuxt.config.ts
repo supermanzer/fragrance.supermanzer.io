@@ -1,7 +1,7 @@
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
-  devtools: { enabled: true },
+  devtools: { enabled: false },
   modules: ['vuetify-nuxt-module'],
   css: ['@mdi/font/css/materialdesignicons.css'],
   vuetify: {
@@ -39,12 +39,4 @@ export default defineNuxtConfig({
     // The SSR payload embeds the one-time token URL, so keep it out of any shared cache.
     '/auth/confirm-recipient': { headers: { 'cache-control': 'no-store' } },
   },
-  vite: {
-    optimizeDeps: {
-      include: [
-        '@vue/devtools-core',
-        '@vue/devtools-kit',
-      ]
-    }
-  }
 })
