@@ -42,6 +42,7 @@ from .grounding import (
     results_naming,
 )
 from .models import (
+    MAX_COLLECTION_SIZE,
     Fragrance,
     PreferenceProfile,
     Recommendation,
@@ -400,7 +401,9 @@ def generate_preference_profile(
     user_id: int, run_id: int, provider: StructuredLLMProvider
 ) -> PreferenceProfile:
     """First LLM call. Reads the fragrance collection and writes a PreferenceProfile row."""
-    fragrances = Fragrance.objects.filter(user_id=user_id).order_by("id")
+    # Sliced so the prompt is bounded whatever the table holds; the write paths
+    # enforce the same cap, this is the backstop that bounds LLM cost.
+    fragrances = Fragrance.objects.filter(user_id=user_id).order_by("id")[:MAX_COLLECTION_SIZE]
     collection_text = "\n".join(
         f"{normalize_label(f.name)} by {normalize_label(f.house)} [{f.status}]"
         + (

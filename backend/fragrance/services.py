@@ -25,6 +25,22 @@ STATUS_ALIASES: dict[str, str] = {
 }
 
 
+# Updates never count toward MAX_COLLECTION_SIZE, so the file's own row count is
+# bounded separately: a 2 MB file repeating one row is otherwise 100k+ lookups.
+MAX_IMPORT_DATA_ROWS = 2000
+
+
+def lock_collection_writes(*, user: User) -> None:
+    """
+    Serialises one user's collection writes. Must run inside transaction.atomic,
+    before the size count: under READ COMMITTED two concurrent writers cannot see
+    each other's uncommitted rows, so a count-then-insert would let parallel
+    requests overshoot MAX_COLLECTION_SIZE. FOR NO KEY UPDATE still lets other
+    tables' foreign-key checks on the user row proceed.
+    """
+    User.objects.select_for_update(no_key=True).get(pk=user.pk)
+
+
 @transaction.atomic
 def import_collection_from_csv(user: User, file_obj: IO[str]) -> dict:
     """
@@ -39,6 +55,9 @@ def import_collection_from_csv(user: User, file_obj: IO[str]) -> dict:
     skipped silently. Raises ValueError (the whole import rolls back, the view
     answers 400) if the import would take the collection over
     MAX_COLLECTION_SIZE; updates to existing rows never count toward the cap.
+    Raises ValueError as well for a file with more than MAX_IMPORT_DATA_ROWS data
+    rows. The user's row is locked first, so concurrent imports for one user run
+    one after another and the cap holds.
     """
     reader = csv.DictReader(file_obj)
 
@@ -54,9 +73,14 @@ def import_collection_from_csv(user: User, file_obj: IO[str]) -> dict:
         )
 
     created = updated = skipped = 0
+    lock_collection_writes(user=user)
     existing_count = Fragrance.objects.filter(user=user).count()
 
-    for row in reader:
+    for row_number, row in enumerate(reader, start=1):
+        if row_number > MAX_IMPORT_DATA_ROWS:
+            raise ValueError(
+                f"CSV has more than {MAX_IMPORT_DATA_ROWS} data rows. Nothing was imported."
+            )
         row = {k.lower(): v for k, v in row.items()}
         name = row["fragrance"].strip().removeprefix("'")
         status = STATUS_ALIASES.get(row["status"].strip().lower())
