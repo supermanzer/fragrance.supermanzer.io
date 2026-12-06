@@ -1136,7 +1136,7 @@ class PromptHygieneTests(TestCase):
         provider = _SequenceProvider([{"intro": "hi", "rationales": []}])
         with self.assertLogs("fragrance.llm", level="WARNING") as logs:
             generate_email_content(
-                run_id=run.id,
+                user_id=run.user_id, run_id=run.id,
                 verified_picks=[{"name": "Ombré\nLeather", "house": "Dior", "status": "confirmed"}],
                 provider=provider,
             )

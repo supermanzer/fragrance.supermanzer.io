@@ -773,21 +773,24 @@ def _write_email_copy(
 
 
 def generate_email_content(
-    run_id: int, verified_picks: list[dict], provider: StructuredLLMProvider
+    user_id: int,
+    run_id: int,
+    verified_picks: list[dict],
+    provider: StructuredLLMProvider,
 ) -> None:
     """
     Final LLM call. Updates Recommendation rows with rationale and stores the intro on the run.
     verified_picks contains both 'confirmed' and 'replaced' entries; only confirmed picks
     receive rationale and appear in the email.
     """
-    run = RecommendationRun.objects.select_related("profile").get(id=run_id)
+    run = RecommendationRun.objects.select_related("profile").get(id=run_id, user_id=user_id)
     profile = run.profile
 
     # id order matches creation order — recs are inserted sequentially in search.py.
     recs = list(
-        Recommendation.objects.filter(run_id=run_id, status="confirmed").order_by(
-            "id"
-        )
+        Recommendation.objects.filter(
+            run_id=run_id, user_id=user_id, status="confirmed"
+        ).order_by("id")
     )
     confirmed_names = [rec.name for rec in recs]
 

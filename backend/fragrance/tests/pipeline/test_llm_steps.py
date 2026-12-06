@@ -55,7 +55,7 @@ class GenerateEmailContentTests(TestCase):
 
         fake_provider = _FakeProvider(response=fake_result)
         generate_email_content(
-            run_id=self.run.id, verified_picks=verified_picks, provider=fake_provider
+            user_id=self.user.id, run_id=self.run.id, verified_picks=verified_picks, provider=fake_provider
         )
 
         rec1.refresh_from_db()
@@ -88,7 +88,7 @@ class GenerateEmailContentTests(TestCase):
         fake_provider = _FakeProvider(response=fake_result)
         with self.assertLogs("fragrance.llm", level="WARNING") as logs:
             generate_email_content(
-                run_id=self.run.id,
+                user_id=self.user.id, run_id=self.run.id,
                 verified_picks=verified_picks,
                 provider=fake_provider,
             )

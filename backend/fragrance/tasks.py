@@ -278,7 +278,7 @@ def monthly_fragrance_run(
             backups=backups,
         )
         check_deadline()
-        generate_email_content(run_id=run.id, verified_picks=picks, provider=provider)  # ty: ignore[unresolved-attribute]
+        generate_email_content(user_id=user_id, run_id=run.id, verified_picks=picks, provider=provider)  # ty: ignore[unresolved-attribute]
         check_deadline()
         run.status = 'done'  # ty: ignore[invalid-assignment]
         run.email_status = 'pending'  # ty: ignore[invalid-assignment]
@@ -498,7 +498,7 @@ def render_and_send_email(user_id: int, run_id: int) -> None:
         RecommendationRun.objects  # ty: ignore[unresolved-attribute]
         .select_related('profile')
         .prefetch_related('picks')
-        .get(id=run_id)
+        .get(id=run_id, user_id=user_id)
     )
     recipient = _delivery_address(user_id=user_id)
 

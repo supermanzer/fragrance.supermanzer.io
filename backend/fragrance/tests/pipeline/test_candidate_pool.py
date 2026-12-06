@@ -497,7 +497,7 @@ class EmailContentSafetyTests(TestCase):
                 return {"intro": answer[0], "rationales": [{"name": "Spare", "rationale": answer[1]}]}
 
         generate_email_content(
-            run_id=self.run.id,
+            user_id=self.user.id, run_id=self.run.id,
             verified_picks=[{"name": "Spare", "house": house, "status": "confirmed"}],
             provider=_Sequence(),
         )
@@ -553,7 +553,7 @@ class EmailContentSafetyTests(TestCase):
 
         with self.assertLogs("fragrance.llm", level="WARNING"):
             generate_email_content(
-                run_id=self.run.id,
+                user_id=self.user.id, run_id=self.run.id,
                 verified_picks=[{"name": "Spare", "house": "H", "status": "confirmed"}],
                 provider=_Sequence(),
             )
@@ -565,7 +565,7 @@ class EmailContentSafetyTests(TestCase):
         provider = _ToolProvider({"generate_email_content": {"intro": "Hello.", "rationales": []}})
         with self.assertLogs("fragrance.llm", level="WARNING"):
             generate_email_content(
-                run_id=self.run.id,
+                user_id=self.user.id, run_id=self.run.id,
                 verified_picks=[{"name": "Spare", "house": "H", "status": "confirmed"}],
                 provider=provider,
             )

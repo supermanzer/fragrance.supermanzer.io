@@ -139,7 +139,7 @@ class RunTaskBoundaryTests(TestCase):
 
         with self.assertRaises(SoftTimeLimitExceeded):
             generate_email_content(
-                run_id=self.run.id,
+                user_id=self.user.id, run_id=self.run.id,
                 verified_picks=[{"name": "Aventus", "house": "Creed", "status": "confirmed"}],
                 provider=provider,
             )
@@ -148,7 +148,7 @@ class RunTaskBoundaryTests(TestCase):
 
     def test_an_ordinary_re_ask_failure_is_still_absorbed(self) -> None:
         generate_email_content(
-            run_id=self.run.id,
+            user_id=self.user.id, run_id=self.run.id,
             verified_picks=[{"name": "Aventus", "house": "Creed", "status": "confirmed"}],
             provider=_RaisingOnReask(error=TimeoutError()),
         )
