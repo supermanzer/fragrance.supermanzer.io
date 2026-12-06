@@ -6,10 +6,10 @@ belongs to another account is never read, rated, mailed or modified.
 from django.contrib.auth.models import User
 from django.core import mail
 from django.test import TestCase
-from fragrance.llm import generate_email_content
+from fragrance.llm import generate_email_content, generate_preference_profile
 from fragrance.models import FragranceConfig, PreferenceProfile, Recommendation, RecommendationRun
 from fragrance.tasks import render_and_send_email
-from fragrance.tests.support.llm_fakes import _FakeProvider
+from fragrance.tests.support.llm_fakes import _VALID_PROFILE_RESPONSE, _FakeProvider
 
 
 class RunScopingTests(TestCase):
@@ -80,3 +80,15 @@ class RunScopingTests(TestCase):
 
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, ["dave@example.test"])
+
+    def test_a_new_profile_is_linked_only_to_the_requesting_users_run(self) -> None:
+        provider = _FakeProvider(response=_VALID_PROFILE_RESPONSE)
+        own_run = RecommendationRun.objects.create(user=self.other, status="running")
+
+        generate_preference_profile(user_id=self.other.id, run_id=self.run.id, provider=provider)
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.profile.user_id, self.owner.id)  # the owner's profile, untouched
+
+        profile = generate_preference_profile(user_id=self.other.id, run_id=own_run.id, provider=provider)
+        own_run.refresh_from_db()
+        self.assertEqual(own_run.profile_id, profile.id)

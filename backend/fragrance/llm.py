@@ -443,7 +443,7 @@ def generate_preference_profile(
         search_angle_2=profile_data["search_angle_2"],
     )
     # Link the profile back to the run so render_and_send_email can load it via select_related.
-    RecommendationRun.objects.filter(id=run_id).update(profile=profile)
+    RecommendationRun.objects.filter(id=run_id, user_id=user_id).update(profile=profile)
     return profile
 
 
