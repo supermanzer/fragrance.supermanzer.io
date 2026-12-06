@@ -24,7 +24,7 @@ from kombu.exceptions import OperationalError
 from rest_framework import generics, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.fields import DateTimeField as DRFDateTimeField
-from rest_framework.exceptions import APIException, NotFound, ParseError, Throttled
+from rest_framework.exceptions import APIException, NotFound, ParseError, Throttled, ValidationError
 from rest_framework.parsers import MultiPartParser
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -35,6 +35,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from . import billing, recipient
 from .ai_providers.base import sanitize_sdk_error_message, sanitized_exc_info
 from .models import (
+    MAX_COLLECTION_SIZE,
     BetaSignup,
     Fragrance,
     FragranceConfig,
@@ -73,6 +74,7 @@ from .services import (
     has_completed_run,
     hash_signup_ip,
     import_collection_from_csv,
+    lock_collection_writes,
     normalize_email,
     resolve_beta_invite_signup,
     start_recommendation_run,
@@ -821,19 +823,32 @@ class FragranceViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
-        self._save_or_conflict(serializer=serializer, user=self.request.user)
+        self._save_or_conflict(serializer=serializer, lock_user=self.request.user, user=self.request.user)
 
     def perform_update(self, serializer):
         self._save_or_conflict(serializer=serializer)
 
     @staticmethod
-    def _save_or_conflict(serializer: FragranceSerializer, **extra: User) -> None:
+    def _save_or_conflict(
+        serializer: FragranceSerializer, lock_user: User | None = None, **extra: User
+    ) -> None:
         # Backstop for the race the serializer's identity check cannot close
         # (two concurrent writes of one identity): the unique constraint wins
         # and the loser gets a 409, not a 500. The savepoint keeps the
-        # surrounding transaction usable.
+        # surrounding transaction usable. A create also takes the user's
+        # collection lock and re-counts under it: the serializer's count is only
+        # a fast refusal and cannot see a concurrent writer's uncommitted rows.
         try:
             with transaction.atomic():
+                if lock_user is not None:
+                    lock_collection_writes(user=lock_user)
+                    if Fragrance.objects.filter(user=lock_user).count() >= MAX_COLLECTION_SIZE:  # ty: ignore[unresolved-attribute]
+                        raise ValidationError({
+                            'non_field_errors': [
+                                f'Your collection is limited to {MAX_COLLECTION_SIZE} fragrances. '
+                                'Remove some before adding more.'
+                            ]
+                        })
                 serializer.save(**extra)
         except IntegrityError:
             raise FragranceConflict()
@@ -874,6 +889,11 @@ class ImportCollectionView(generics.GenericAPIView):
         except ValueError as exc:
             return Response(
                 {"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+            )
+        except IntegrityError:
+            return Response(
+                {"detail": "Your collection changed during the import. Nothing was imported; try again."},
+                status=status.HTTP_409_CONFLICT,
             )
 
 
