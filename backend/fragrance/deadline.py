@@ -19,6 +19,21 @@ from .ai_providers.base import StructuredLLMProvider
 
 RUN_SOFT_TIME_LIMIT = 1200
 
+# Model calls one attempt may make. The worst legitimate attempt is 15 (profile, extraction,
+# selection, up to 10 replacement asks, 2 email asks); this bounds a runaway loop, not normal use.
+LLM_CALLS_PER_ATTEMPT = 16
+
+
+class LLMCallBudgetExceeded(Exception):
+    """
+    One attempt asked for more model calls than LLM_CALLS_PER_ATTEMPT. Not a CandidateCountError
+    or StructuredOutputError, so no per-step fallback absorbs it; it ends the retry chain (a retry
+    would repeat the same spend). The message is constant: it reaches run.error_message.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("The run made more AI model calls than one attempt allows.")
+
 _deadline: ContextVar[float | None] = ContextVar("run_deadline", default=None)
 
 
@@ -42,10 +57,17 @@ def check_deadline() -> None:
 
 
 class DeadlineProvider:
-    """Wraps a provider so the deadline is checked before every model call."""
+    """
+    Wraps a provider for one attempt: the deadline is checked before every model call, and the
+    calls are counted against max_calls. A failed call still counts: it was still paid for.
+    """
 
-    def __init__(self, *, provider: StructuredLLMProvider) -> None:
+    def __init__(
+        self, *, provider: StructuredLLMProvider, max_calls: int = LLM_CALLS_PER_ATTEMPT
+    ) -> None:
         self._provider = provider
+        self._max_calls = max_calls
+        self._calls = 0
 
     def generate_structured(
         self,
@@ -57,6 +79,9 @@ class DeadlineProvider:
         max_tokens: int,
     ) -> dict:
         check_deadline()
+        if self._calls >= self._max_calls:
+            raise LLMCallBudgetExceeded()
+        self._calls += 1
         return self._provider.generate_structured(
             prompt=prompt,
             tool_name=tool_name,

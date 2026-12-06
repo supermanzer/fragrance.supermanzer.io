@@ -12,7 +12,9 @@ from django.test import SimpleTestCase, TestCase
 from fragrance.ai_providers.anthropic_provider import AnthropicProvider
 from fragrance.deadline import (
     RUN_SOFT_TIME_LIMIT,
+    LLM_CALLS_PER_ATTEMPT,
     DeadlineProvider,
+    LLMCallBudgetExceeded,
     check_deadline,
     clear_deadline,
     start_deadline,
@@ -68,6 +70,36 @@ class DeadlineHelperTests(SimpleTestCase):
         with self.assertRaises(SoftTimeLimitExceeded):
             provider.generate_structured(**kwargs)
         self.assertEqual(len(inner.calls), 1)
+
+    def test_the_call_budget_is_sixteen_and_the_next_call_is_refused_unsent(self) -> None:
+        self.assertEqual(LLM_CALLS_PER_ATTEMPT, 16)
+        inner = _FakeProvider(response={"ok": True})
+        provider = DeadlineProvider(provider=inner)
+        kwargs = {"prompt": "p", "tool_name": "t", "description": "d", "schema": {}, "max_tokens": 1}
+        for _ in range(16):
+            provider.generate_structured(**kwargs)
+        with self.assertRaises(LLMCallBudgetExceeded):
+            provider.generate_structured(**kwargs)
+        self.assertEqual(len(inner.calls), 16)
+
+    def test_a_failed_call_still_spends_budget(self) -> None:
+        inner = _FakeProvider(response={"ok": True})
+        provider = DeadlineProvider(provider=inner, max_calls=2)
+        kwargs = {"prompt": "p", "tool_name": "t", "description": "d", "schema": {}, "max_tokens": 1}
+        with patch.object(inner, "generate_structured", side_effect=RuntimeError("down")):
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    provider.generate_structured(**kwargs)
+            with self.assertRaises(LLMCallBudgetExceeded):
+                provider.generate_structured(**kwargs)
+
+    def test_each_attempt_gets_its_own_budget(self) -> None:
+        inner = _FakeProvider(response={"ok": True})
+        kwargs = {"prompt": "p", "tool_name": "t", "description": "d", "schema": {}, "max_tokens": 1}
+        for _ in range(2):
+            provider = DeadlineProvider(provider=inner, max_calls=3)
+            for _ in range(3):
+                provider.generate_structured(**kwargs)
 
     def test_searches_and_verification_refuse_to_start_after_the_deadline(self) -> None:
         start_deadline()

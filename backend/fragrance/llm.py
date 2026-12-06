@@ -16,6 +16,7 @@ import re
 from celery.exceptions import SoftTimeLimitExceeded
 
 from .ai_providers.base import StructuredLLMProvider
+from .deadline import LLMCallBudgetExceeded
 from .dedup import (
     REASON_COLLECTION,
     REASON_OWNED,
@@ -748,8 +749,8 @@ def _write_email_copy(
                 schema=build_email_content_tool_schema(confirmed_names=names),
                 max_tokens=2048,
             )
-        except SoftTimeLimitExceeded:
-            # The run is out of time; the task must record it, not carry on.
+        except (SoftTimeLimitExceeded, LLMCallBudgetExceeded):
+            # Out of time or out of call budget; the task must record it, not carry on.
             raise
         except Exception as exc:
             if not attempt:

@@ -194,3 +194,38 @@ class RunTaskBoundaryTests(TestCase):
 
         self.run.refresh_from_db()
         self.assertEqual((self.run.status, self.run.retry_state), ("failed", "exhausted"))
+
+    def test_a_blown_call_budget_ends_the_chain_through_the_task(self) -> None:
+        from fragrance.deadline import LLMCallBudgetExceeded
+
+        with (
+            patch("fragrance.tasks.registry.build_provider", return_value=object()),
+            patch("fragrance.tasks._resolve_profile", side_effect=LLMCallBudgetExceeded()),
+        ):
+            with self.assertRaises(LLMCallBudgetExceeded):
+                monthly_fragrance_run(user_id=self.user.id, run_id=self.run.id)
+
+        self.run.refresh_from_db()
+        self.assertEqual((self.run.status, self.run.retry_state), ("failed", "exhausted"))
+        self.assertNotIn("\n", self.run.error_message)
+
+    def test_a_blown_budget_on_an_email_reask_is_not_swallowed(self) -> None:
+        from fragrance.deadline import LLMCallBudgetExceeded
+
+        class _SecondCallOverBudget:
+            calls = 0
+
+            def generate_structured(self, **kwargs: object) -> dict:
+                type(self).calls += 1
+                if type(self).calls == 1:
+                    return {"intro": "Hi.", "rationales": [{"name": "Aventus", "rationale": ""}]}
+                raise LLMCallBudgetExceeded()
+
+        with self.assertRaises(LLMCallBudgetExceeded):
+            generate_email_content(
+                user_id=self.user.id,
+                run_id=self.run.id,
+                verified_picks=[{"name": "Aventus", "house": "Creed", "status": "confirmed"}],
+                provider=_SecondCallOverBudget(),
+            )
+        self.assertEqual(_SecondCallOverBudget.calls, 2)

@@ -38,6 +38,7 @@ from .candidate_pool import build_candidate_pool
 from .deadline import (
     RUN_SOFT_TIME_LIMIT,
     DeadlineProvider,
+    LLMCallBudgetExceeded,
     check_deadline,
     clear_deadline,
     deadline_passed,
@@ -107,11 +108,11 @@ NON_RETRYABLE_CONFIG_EXCEPTIONS = (
 
 
 # Failures that end the retry chain at once. Dedup exhaustion means the model
-# kept answering with fragrances the user already has: more attempts would
-# mostly repeat the spend. Everything else, including a month's search yielding
+# kept answering with fragrances the user already has, and a blown LLM call
+# budget means a loop in the pipeline: more attempts would mostly repeat the spend. Everything else, including a month's search yielding
 # too few new fragrances (InsufficientCandidatesError), gets the next-day retry,
 # when the search results can differ.
-FINAL_RUN_EXCEPTIONS = (DedupExhaustedError,)
+FINAL_RUN_EXCEPTIONS = (DedupExhaustedError, LLMCallBudgetExceeded)
 
 
 RATING_ACTIONS = ('own', 'like', 'dislike')
