@@ -51,7 +51,7 @@ const sections: readonly LegalSection[] = [
     id: 'what-the-service-does',
     title: '2. What the Service does',
     blocks: [
-      `Fragrances is a personal recommendation service. You record fragrances you own, like, or dislike, along with optional notes. Each month, the Service analyses that collection, searches the web for new releases, verifies the candidates, and emails you a shortlist of five fragrances with a short explanation for each.`,
+      `Fragrances is a personal recommendation service. You record fragrances you own, like, or dislike, along with optional notes. Each month, the Service analyses that collection, searches the web for new releases, verifies the candidates, and emails you a shortlist of up to five fragrances with a short explanation for each.`,
       `The Service uses third-party artificial intelligence models and a web search engine to do this. Descriptions of how it works elsewhere on the site are summaries, not promises about a specific method, and we may change how it works at any time.`,
     ],
   },
