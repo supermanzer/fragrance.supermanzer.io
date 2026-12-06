@@ -262,7 +262,16 @@ class _BackoffRequestsClient(stripe.RequestsClient):
         **kwargs: Any,
     ) -> Any:
         self._last_request.target = f"{method.upper()} {urlsplit(url).path}"
-        return super().request(method, url, headers, post_data, **kwargs)
+        try:
+            return super().request(method, url, headers, post_data, **kwargs)
+        except stripe.APIConnectionError as exc:
+            # stripe wraps ANY Exception from the send, Celery's soft time limit included, in
+            # an APIConnectionError, which callers then treat as a Stripe outage and carry on.
+            # The signal is the task's own deadline: hand it back unwrapped. (APIConnectionError
+            # is what the SDK's retry loop catches, so this also keeps it from being retried.)
+            if isinstance(exc.__cause__, SoftTimeLimitExceeded):
+                raise exc.__cause__ from None
+            raise
 
     def _should_retry(
         self,

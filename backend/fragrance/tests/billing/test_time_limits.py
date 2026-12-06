@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import stripe
 from celery.exceptions import Retry, SoftTimeLimitExceeded
-from django.test import override_settings
+from django.test import TestCase, override_settings
 from fragrance import billing
 from fragrance.models import StripeEvent
 from fragrance.tasks import process_stripe_event, reconcile_stripe_subscriptions
@@ -80,3 +80,65 @@ class ReconcileSoftLimitTests(StripeClientTestCase):
                 summary = billing.reconcile_subscriptions()
 
         self.assertEqual(summary["errors"], 1)
+
+
+@override_settings(STRIPE_SECRET_KEY="sk_test_softlimit", STRIPE_API_VERSION="2026-08-26.dahlia")
+class StripeSdkSoftLimitTests(TestCase):
+    """
+    Through the real SDK retry loop (only the wire is faked): stripe's RequestsClient wraps any
+    Exception from the HTTP send, Celery's SoftTimeLimitExceeded included, in APIConnectionError,
+    which callers then log as a Stripe outage and carry on past the task's deadline. The background
+    client must hand the signal back unwrapped.
+    """
+
+    def _call(self, *, script: list):
+        import requests
+        from fragrance.tests.billing.test_background_backoff import _ScriptedStripe
+
+        server = _ScriptedStripe(script=script)
+        sleeps: list[float] = []
+        with patch.object(
+            requests.Session, "request", autospec=True, side_effect=server.handle
+        ), patch("stripe._http_client.time.sleep", side_effect=sleeps.append):
+            try:
+                result = billing.get_stripe_client().v1.customers.create(params={"email": "a@example.test"})
+            except (stripe.StripeError, SoftTimeLimitExceeded) as exc:
+                result = exc
+        return server, result, sleeps
+
+    def test_soft_limit_during_a_send_surfaces_unwrapped_and_is_not_retried(self) -> None:
+        server, result, sleeps = self._call(script=[SoftTimeLimitExceeded()])
+
+        self.assertIsInstance(result, SoftTimeLimitExceeded)
+        self.assertEqual(len(server.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_soft_limit_on_a_retry_attempt_still_propagates(self) -> None:
+        server, result, _ = self._call(script=[503, SoftTimeLimitExceeded()])
+
+        self.assertIsInstance(result, SoftTimeLimitExceeded)
+        self.assertEqual(len(server.calls), 2)
+
+    def test_an_ordinary_connection_error_is_still_retried(self) -> None:
+        import requests
+
+        server, result, sleeps = self._call(script=[requests.exceptions.ConnectionError("reset")])
+
+        self.assertEqual(result.id, "cus_ok")
+        self.assertEqual(len(server.calls), 2)
+        self.assertEqual(len(sleeps), 1)
+
+    def test_reconcile_through_the_real_client_stops_on_a_soft_limit_in_the_listing_call(self) -> None:
+        from fragrance.tests.billing.test_background_backoff import _ScriptedStripe
+        from unittest.mock import patch as _patch
+
+        import requests
+
+        server = _ScriptedStripe(script=[SoftTimeLimitExceeded()])
+        with _patch.object(requests.Session, "request", autospec=True, side_effect=server.handle), _patch(
+            "stripe._http_client.time.sleep"
+        ):
+            with self.assertRaises(SoftTimeLimitExceeded):
+                billing.reconcile_subscriptions(client=billing.get_stripe_client())
+
+        self.assertEqual(len(server.calls), 1)
