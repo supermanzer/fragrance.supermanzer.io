@@ -6,6 +6,7 @@
     </div>
 
     <FragranceSearch
+      scope="recommendations"
       class="mb-8"
       :disabled="!hasLoaded"
     />

@@ -86,7 +86,10 @@
       </VFadeTransition>
     </div>
 
-    <FragranceSearch class="mb-8" />
+    <FragranceSearch
+      scope="recommendations"
+      class="mb-8"
+    />
 
     <RunStatusNotice
       v-if="!loading && !error && runs.length"

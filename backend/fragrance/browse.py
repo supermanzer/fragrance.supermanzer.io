@@ -13,7 +13,9 @@ from .slugs import slugify_house, slugify_name
 
 SEARCH_MIN_LENGTH = 2
 SEARCH_MAX_LENGTH = 100
-SEARCH_RESULT_CAP = 25
+SEARCH_RESULT_CAP = 25  # unscoped (both lists) search, per list
+SEARCH_SCOPED_RESULT_CAP = 100  # single-scope search
+SEARCH_SCOPES = ("recommendations", "collection")
 
 
 def _token_q(*, token: str) -> Q | None:

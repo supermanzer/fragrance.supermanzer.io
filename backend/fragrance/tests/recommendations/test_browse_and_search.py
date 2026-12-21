@@ -156,20 +156,88 @@ class GlobalSearchTests(BrowseTestBase):
         self.assertEqual(self.names(response=response, key="recommendations"), ["One"])
         self.assertEqual(self.names(response=response, key="collection"), ["Three"])
 
-    def test_results_capped_at_25(self) -> None:
+    def test_unscoped_results_capped_at_25_and_flagged_truncated(self) -> None:
         for i in range(30):
             _pick(user=self.user, run=self.run, name=f"Scent {i:02d}", house="Hh")
             Fragrance.objects.create(user=self.user, name=f"Frag {i:02d}", house="Hh", status="own")
         response = self.client.get(self.url, {"q": "hh"})
         self.assertEqual(len(response.data["recommendations"]), 25)
         self.assertEqual(len(response.data["collection"]), 25)
+        self.assertEqual(response.data["limit"], 25)
+        self.assertEqual(response.data["truncated"], {"recommendations": True, "collection": True})
+
+    def test_exactly_at_cap_is_not_truncated(self) -> None:
+        for i in range(25):
+            _pick(user=self.user, run=self.run, name=f"Scent {i:02d}", house="Hh")
+        response = self.client.get(self.url, {"q": "hh"})
+        self.assertEqual(len(response.data["recommendations"]), 25)
+        self.assertFalse(response.data["truncated"]["recommendations"])
+
+    def test_scoped_search_returns_only_that_list_with_cap_100(self) -> None:
+        for i in range(105):
+            _pick(user=self.user, run=self.run, name=f"Scent {i:03d}", house="Hh")
+        Fragrance.objects.create(user=self.user, name="Frag", house="Hh", status="own")
+        recs = self.client.get(self.url, {"q": "hh", "scope": "recommendations"})
+        self.assertEqual(len(recs.data["recommendations"]), 100)
+        self.assertEqual(recs.data["collection"], [])
+        self.assertEqual(recs.data["limit"], 100)
+        self.assertEqual(recs.data["truncated"], {"recommendations": True, "collection": False})
+        col = self.client.get(self.url, {"q": "hh", "scope": "collection"})
+        self.assertEqual(self.names(response=col, key="collection"), ["Frag"])
+        self.assertEqual(col.data["recommendations"], [])
+        self.assertFalse(col.data["truncated"]["collection"])
+
+    def test_scoped_search_shows_every_match_under_cap(self) -> None:
+        for i in range(40):
+            Fragrance.objects.create(user=self.user, name=f"Frag {i:02d}", house="Hh", status="own")
+        response = self.client.get(self.url, {"q": "hh", "scope": "collection"})
+        self.assertEqual(len(response.data["collection"]), 40)
+        self.assertFalse(response.data["truncated"]["collection"])
+
+    def test_unknown_scope_rejected(self) -> None:
+        self.assertEqual(self.client.get(self.url, {"q": "dior", "scope": "all"}).status_code, 400)
+        self.assertEqual(self.client.get(self.url, {"q": "dior", "scope": ""}).status_code, 400)
+
+    def test_scoped_search_never_leaks_other_users(self) -> None:
+        _pick(user=self.other, run=self.other_run, name="Secret Pick", house="Hidden")
+        Fragrance.objects.create(user=self.other, name="Secret Own", house="Hidden", status="own")
+        for scope in ("recommendations", "collection"):
+            response = self.client.get(self.url, {"q": "hidden", "scope": scope})
+            self.assertEqual(response.data["recommendations"], [])
+            self.assertEqual(response.data["collection"], [])
+
+    def test_partial_and_multi_token_matching(self) -> None:
+        for name, house in [
+            ("Oud Wood", "Tom Ford"),
+            ("Ombré Leather", "Tom Ford"),
+            ("Sauvage", "Dior"),
+            ("L'Homme Idéal", "Guerlain"),
+        ]:
+            Fragrance.objects.create(user=self.user, name=name, house=house, status="own")
+        cases = {
+            "tom f": ["Ombré Leather", "Oud Wood"],
+            "ford": ["Ombré Leather", "Oud Wood"],
+            "oud": ["Oud Wood"],
+            "ud wo": ["Oud Wood"],  # tokens match independently
+            "sauv": ["Sauvage"],
+            "ior": ["Sauvage"],
+            "ideal": ["L'Homme Idéal"],
+            "lhomme": ["L'Homme Idéal"],
+            "l'homme ideal": ["L'Homme Idéal"],
+            "ombre": ["Ombré Leather"],
+            "guer": ["L'Homme Idéal"],
+        }
+        for q, expected in cases.items():
+            response = self.client.get(self.url, {"q": q, "scope": "collection"})
+            self.assertEqual(self.names(response=response, key="collection"), expected, q)
 
     def test_other_users_data_never_appears(self) -> None:
         _pick(user=self.other, run=self.other_run, name="Secret Pick", house="Hidden")
         Fragrance.objects.create(user=self.other, name="Secret Own", house="Hidden", status="own")
         for q in ("secret", "hidden"):
             response = self.client.get(self.url, {"q": q})
-            self.assertEqual(response.data, {"recommendations": [], "collection": []})
+            self.assertEqual(response.data["recommendations"], [])
+            self.assertEqual(response.data["collection"], [])
 
     def test_scoped_throttle(self) -> None:
         from unittest.mock import patch

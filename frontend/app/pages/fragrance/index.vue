@@ -27,7 +27,10 @@
       </LapsedGate>
     </div>
 
-    <FragranceSearch class="mb-8" />
+    <FragranceSearch
+      scope="collection"
+      class="mb-8"
+    />
 
     <!-- Filtering tabs -->
     <v-tabs
@@ -92,8 +95,7 @@
             elevation="1"
             rounded="lg"
             height="100%"
-            :border="focusedId === item.id ? 'primary md' : undefined"
-            class="d-flex flex-column"
+            :class="['d-flex flex-column', { 'fragrance-pulse': focusedId === item.id, 'fragrance-pulse--reduced': focusedId === item.id && pulseReduced }]"
           >
             <v-card-text class="pa-6 flex-grow-1">
               <div class="d-flex align-start justify-space-between mb-1">
@@ -481,6 +483,9 @@ const route = useRoute()
 const router = useRouter()
 const goTo = useGoTo()
 const focusedId = ref<number | null>(null)
+const pulseReduced = ref(false)
+const PULSE_MS = 3000
+let pulseTimer: ReturnType<typeof setTimeout> | null = null
 const notFoundNotice = ref<string | null>(null)
 
 watch(
@@ -509,12 +514,22 @@ async function applyFocus(focusParam: string): Promise<void> {
     return
   }
   const reduced = prefersReducedMotion()
+  // Drop the class and force a style flush so picking another hit (or the same one) restarts the animation.
+  if (pulseTimer !== null) clearTimeout(pulseTimer)
+  focusedId.value = null
+  await nextTick()
+  document.getElementById(`fragrance-${id}`)?.getBoundingClientRect()
+  pulseReduced.value = reduced
   focusedId.value = id
   await goTo(`#fragrance-${id}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
-  setTimeout(() => {
+  pulseTimer = setTimeout(() => {
     if (focusedId.value === id) focusedId.value = null
-  }, 2500)
+    pulseTimer = null
+  }, PULSE_MS)
 }
+onBeforeUnmount(() => {
+  if (pulseTimer !== null) clearTimeout(pulseTimer)
+})
 
 // --- Add / Edit ---
 const dialog = ref(false)
@@ -624,3 +639,37 @@ async function doDelete(): Promise<void> {
   }
 }
 </script>
+
+<style scoped>
+/* Search-hit highlight: three 1s pulses = 3s, matching PULSE_MS in the script. */
+.fragrance-pulse {
+  animation: fragrance-pulse 1s ease-in-out 3;
+}
+
+@keyframes fragrance-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(var(--v-theme-primary), 0);
+    outline: 2px solid rgba(var(--v-theme-primary), 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(var(--v-theme-primary), 0.35);
+    outline: 2px solid rgb(var(--v-theme-primary));
+  }
+}
+
+/* Reduced motion: a static outline instead; the script removes the class after the same 3s. */
+.fragrance-pulse--reduced {
+  animation: none;
+  outline: 3px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fragrance-pulse {
+    animation: none;
+    outline: 3px solid rgb(var(--v-theme-primary));
+    outline-offset: 2px;
+  }
+}
+</style>

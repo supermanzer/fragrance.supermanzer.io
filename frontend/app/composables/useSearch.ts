@@ -16,16 +16,20 @@ export interface CollectionHit {
   status: 'own' | 'like' | 'dislike'
 }
 
+export type SearchScope = 'recommendations' | 'collection'
+
 interface SearchResponse {
   recommendations: RecommendationHit[]
   collection: CollectionHit[]
+  // Cap the server applied, and whether each list had more matches than it returned.
+  limit: number
+  truncated: { recommendations: boolean; collection: boolean }
 }
 
 export type SearchState = 'idle' | 'loading' | 'ready' | 'error' | 'throttled'
 
 export const SEARCH_MIN_LENGTH = 2
 export const SEARCH_MAX_LENGTH = 100
-export const SEARCH_RESULT_CAP = 25
 const DEBOUNCE_MS = 250
 
 function isTooManyRequests(err: unknown): boolean {
@@ -34,10 +38,12 @@ function isTooManyRequests(err: unknown): boolean {
   return e.status === 429 || e.statusCode === 429 || e.response?.status === 429
 }
 
-export function useSearch() {
+export function useSearch(scope: SearchScope) {
   const { api } = useApi()
   const recommendations = ref<RecommendationHit[]>([])
   const collection = ref<CollectionHit[]>([])
+  const limit = ref(0)
+  const truncated = ref(false)
   const state = ref<SearchState>('idle')
   const lastQuery = ref('')
 
@@ -59,6 +65,7 @@ export function useSearch() {
     cancel()
     recommendations.value = []
     collection.value = []
+    truncated.value = false
     lastQuery.value = ''
     state.value = 'idle'
   }
@@ -71,12 +78,14 @@ export function useSearch() {
     state.value = 'loading'
     try {
       const data = await api<SearchResponse>('/search/', {
-        query: { q: query },
+        query: { q: query, scope },
         signal: controller.signal,
       })
       if (mySeq !== seq) return
       recommendations.value = data.recommendations
       collection.value = data.collection
+      limit.value = data.limit
+      truncated.value = data.truncated[scope]
       state.value = 'ready'
     } catch (err: unknown) {
       if (mySeq !== seq) return
@@ -109,5 +118,5 @@ export function useSearch() {
 
   onUnmounted(cancel)
 
-  return { recommendations, collection, state, setQuery, retry, reset }
+  return { recommendations, collection, limit, truncated, state, setQuery, retry, reset }
 }

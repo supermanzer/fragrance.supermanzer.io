@@ -17,7 +17,7 @@
       rounded="lg"
       density="comfortable"
       prepend-inner-icon="mdi-magnify"
-      label="Search recommendations and collection"
+      :label="label"
       placeholder="Name or house"
       :disabled="disabled"
       :loading="state === 'loading'"
@@ -103,10 +103,10 @@
 
       <template #append-item>
         <VListItem
-          v-if="capped"
+          v-if="truncated"
           role="presentation"
           class="text-caption text-medium-emphasis"
-          title="Showing the first 25 in each list. Add more of the name to narrow it."
+          :title="`Showing the first ${limit} matches. Add more of the name to narrow it.`"
         />
       </template>
     </VAutocomplete>
@@ -126,20 +126,21 @@ import {
   useSearch,
   SEARCH_MAX_LENGTH,
   SEARCH_MIN_LENGTH,
-  SEARCH_RESULT_CAP,
   type CollectionHit,
   type RecommendationHit,
+  type SearchScope,
 } from '~/composables/useSearch'
 import { formatMonthYear } from '~/utils/browse'
 import { statusColor } from '~/utils/rating'
 
 type RecItem = RecommendationHit & { kind: 'rec'; key: string }
 type ColItem = CollectionHit & { kind: 'col'; key: string }
-type HeaderItem = { type: 'subheader'; kind: 'header'; key: string; name: string; house?: undefined }
-type ListItem = RecItem | ColItem | HeaderItem
-type HitItem = RecItem | ColItem
+type ListItem = RecItem | ColItem
+type HitItem = ListItem
 
 const props = withDefaults(defineProps<{
+  /** Which list this page's search covers; the page's data decides, not the user. */
+  readonly scope: SearchScope
   readonly maxWidth?: string | number
   readonly disabled?: boolean
 }>(), {
@@ -151,7 +152,7 @@ const emit = defineEmits<{
   select: [item: HitItem]
 }>()
 
-const { recommendations, collection, state, setQuery, retry, reset } = useSearch()
+const { recommendations, collection, limit, truncated, state, setQuery, retry, reset } = useSearch(props.scope)
 
 // Vuetify can emit null when the clear button is used; reads below tolerate it.
 const query = ref('')
@@ -163,22 +164,15 @@ const maxWidthCss = computed(() =>
   typeof props.maxWidth === 'number' ? `${props.maxWidth}px` : props.maxWidth,
 )
 
-// A group with no hits contributes nothing, not even its header.
-const items = computed<ListItem[]>(() => {
-  const list: ListItem[] = []
-  if (recommendations.value.length) {
-    list.push({ type: 'subheader', kind: 'header', key: 'hdr-rec', name: 'Recommendations' })
-    for (const hit of recommendations.value) list.push({ ...hit, kind: 'rec', key: `rec-${hit.id}` })
-  }
-  if (collection.value.length) {
-    list.push({ type: 'subheader', kind: 'header', key: 'hdr-col', name: 'Collection' })
-    for (const hit of collection.value) list.push({ ...hit, kind: 'col', key: `col-${hit.id}` })
-  }
-  return list
-})
+// The page scopes the search, so only one list is ever shown and no group header is needed.
+const items = computed<ListItem[]>(() =>
+  props.scope === 'collection'
+    ? collection.value.map((hit): ColItem => ({ ...hit, kind: 'col', key: `col-${hit.id}` }))
+    : recommendations.value.map((hit): RecItem => ({ ...hit, kind: 'rec', key: `rec-${hit.id}` })),
+)
 
-const capped = computed(
-  () => recommendations.value.length >= SEARCH_RESULT_CAP || collection.value.length >= SEARCH_RESULT_CAP,
+const label = computed(() =>
+  props.scope === 'collection' ? 'Search your collection' : 'Search recommendations',
 )
 
 // One typed character is below the minimum, so say so instead of showing nothing.
@@ -189,7 +183,7 @@ const liveMessage = computed(() => {
   if (state.value === 'throttled') return 'Too many searches, slow down a moment'
   if (state.value === 'error') return "Search didn't go through"
   if (state.value !== 'ready') return ''
-  const n = recommendations.value.length + collection.value.length
+  const n = items.value.length
   if (n === 0) return 'No matches'
   return n === 1 ? '1 result' : `${n} results`
 })
