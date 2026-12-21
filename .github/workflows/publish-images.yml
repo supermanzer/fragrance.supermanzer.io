@@ -1,0 +1,71 @@
+# Builds the production images on GitHub's runners (the droplet can't: it runs out of RAM)
+# and pushes them to GHCR; the droplet then only pulls:
+#   git pull && docker compose pull && docker compose up -d --no-build
+#
+# First run: let THIS workflow create the packages (don't push them from a laptop first), so
+# they are linked to the repo and the workflow's token may write to them. Afterwards make them
+# public (GitHub profile > Packages > package > Change visibility), or `docker login ghcr.io`
+# on the droplet with a read:packages token.
+#
+# scripts/publish-images.sh (if present on the branch) is the manual laptop fallback.
+name: Publish images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - backend/**
+      - frontend/**
+      - .github/workflows/publish-images.yml
+  workflow_dispatch:
+
+# Least privilege: the default token is read-only; only this workflow may write packages.
+permissions:
+  contents: read
+  packages: write
+
+# A newer push to main supersedes an in-flight build of an older one.
+concurrency:
+  group: publish-images
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: fragrance-backend,  context: ./backend }
+          - { image: fragrance-frontend, context: ./frontend }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags: :latest and :<short-sha> (same scheme as scripts/publish-images.sh, so
+      # IMAGE_TAG=<sha> rollbacks work with either). Also stamps the OCI source label that
+      # links the package to this repository.
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=,format=short
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
