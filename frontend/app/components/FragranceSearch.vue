@@ -152,7 +152,7 @@ const emit = defineEmits<{
   select: [item: HitItem]
 }>()
 
-const { recommendations, collection, limit, truncated, state, setQuery, retry, reset } = useSearch(props.scope)
+const { recommendations, collection, limit, truncated, state, setQuery, retry, reset } = useSearch(() => props.scope)
 
 // Vuetify can emit null when the clear button is used; reads below tolerate it.
 const query = ref('')

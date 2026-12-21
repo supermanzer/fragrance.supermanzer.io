@@ -486,6 +486,8 @@ const focusedId = ref<number | null>(null)
 const pulseReduced = ref(false)
 const PULSE_MS = 3000
 let pulseTimer: ReturnType<typeof setTimeout> | null = null
+// Token so an overlapping applyFocus call cannot have its pulse ended by an older call's timer.
+let focusSeq = 0
 const notFoundNotice = ref<string | null>(null)
 
 watch(
@@ -514,6 +516,7 @@ async function applyFocus(focusParam: string): Promise<void> {
     return
   }
   const reduced = prefersReducedMotion()
+  const mySeq = ++focusSeq
   // Drop the class and force a style flush so picking another hit (or the same one) restarts the animation.
   if (pulseTimer !== null) clearTimeout(pulseTimer)
   focusedId.value = null
@@ -521,11 +524,12 @@ async function applyFocus(focusParam: string): Promise<void> {
   document.getElementById(`fragrance-${id}`)?.getBoundingClientRect()
   pulseReduced.value = reduced
   focusedId.value = id
-  await goTo(`#fragrance-${id}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
+  // Arm the timer before scrolling so it runs from class-add time and a later call can cancel it.
   pulseTimer = setTimeout(() => {
-    if (focusedId.value === id) focusedId.value = null
+    if (focusSeq === mySeq) focusedId.value = null
     pulseTimer = null
   }, PULSE_MS)
+  await goTo(`#fragrance-${id}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
 }
 onBeforeUnmount(() => {
   if (pulseTimer !== null) clearTimeout(pulseTimer)

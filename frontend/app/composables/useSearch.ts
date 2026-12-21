@@ -1,3 +1,4 @@
+import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useApi, isAuthError } from '~/composables/useApi'
 
 export interface RecommendationHit {
@@ -38,7 +39,7 @@ function isTooManyRequests(err: unknown): boolean {
   return e.status === 429 || e.statusCode === 429 || e.response?.status === 429
 }
 
-export function useSearch(scope: SearchScope) {
+export function useSearch(scope: MaybeRefOrGetter<SearchScope>) {
   const { api } = useApi()
   const recommendations = ref<RecommendationHit[]>([])
   const collection = ref<CollectionHit[]>([])
@@ -74,18 +75,21 @@ export function useSearch(scope: SearchScope) {
     controller?.abort()
     controller = new AbortController()
     const mySeq = ++seq
+    // Read the scope per request so a reactive source is honoured.
+    const currentScope = toValue(scope)
     lastQuery.value = query
     state.value = 'loading'
     try {
       const data = await api<SearchResponse>('/search/', {
-        query: { q: query, scope },
+        query: { q: query, scope: currentScope },
         signal: controller.signal,
       })
       if (mySeq !== seq) return
       recommendations.value = data.recommendations
       collection.value = data.collection
-      limit.value = data.limit
-      truncated.value = data.truncated[scope]
+      limit.value = data.limit ?? 0
+      // Optional chaining so a frontend deployed ahead of the backend degrades quietly.
+      truncated.value = data.truncated?.[currentScope] ?? false
       state.value = 'ready'
     } catch (err: unknown) {
       if (mySeq !== seq) return

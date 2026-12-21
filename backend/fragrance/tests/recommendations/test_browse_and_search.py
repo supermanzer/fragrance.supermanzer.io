@@ -285,6 +285,14 @@ class QueryShapeAndThrottleTests(BrowseTestBase):
         self.assertEqual(len(sql), 2)
         self.assertFalse(any("email_html" in statement for statement in sql))
 
+    def test_scoped_search_runs_one_query_and_skips_email_html(self) -> None:
+        self._seed(count=10)
+        sql = self._capture(
+            url="/api/v1/search/", params={"q": "pick", "scope": "recommendations"}
+        )
+        self.assertEqual(len(sql), 1)
+        self.assertFalse(any("email_html" in statement for statement in sql))
+
     def test_runs_query_count_is_constant_with_picks(self) -> None:
         counts = []
         for size in (1, 10):
