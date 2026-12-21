@@ -74,6 +74,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: ${BACKEND_IMAGE:-ghcr.io/supermanzer/fragrance-backend}:${IMAGE_TAG:-latest}
     restart: unless-stopped
     command: /app/.venv/bin/python -m gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120 --access-logfile - --access-logformat '%({x-real-ip}i)s %(m)s %(U)s %(s)s %(b)s %(L)ss rid=%({x-request-id}i)s'
     env_file: backend/.env
@@ -102,6 +103,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: ${BACKEND_IMAGE:-ghcr.io/supermanzer/fragrance-backend}:${IMAGE_TAG:-latest}
     restart: unless-stopped
     command: /app/.venv/bin/python -m celery -A config worker -l info --concurrency 1
     # Compose's default stop grace is 10s. A recommendation run takes minutes, and the worker acks
@@ -129,6 +131,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: ${BACKEND_IMAGE:-ghcr.io/supermanzer/fragrance-backend}:${IMAGE_TAG:-latest}
     restart: unless-stopped
     # DatabaseScheduler reads PeriodicTask rows created per-user via the API
     command: >
@@ -153,6 +156,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+    image: ${FRONTEND_IMAGE:-ghcr.io/supermanzer/fragrance-frontend}:${IMAGE_TAG:-latest}
     restart: unless-stopped
     command: node .output/server/index.mjs
     environment:
