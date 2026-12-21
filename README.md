@@ -129,6 +129,23 @@ Set `PUBLIC_API_BASE` in the environment or a production `.env`:
 PUBLIC_API_BASE=https://fragrances.supermanzer.io/api/v1
 ```
 
+### Building images off the droplet
+
+The droplet runs out of RAM building images, so build on a laptop and pull on the droplet. Images live in GHCR (`ghcr.io/supermanzer/fragrance-backend`, `fragrance-frontend`); the backend image is shared by `backend`, `celery-worker` and `celery-beat`.
+
+```bash
+# laptop (one-time: docker login ghcr.io with a PAT that has write:packages)
+scripts/publish-images.sh            # builds linux/amd64, pushes :latest and :<git-sha>
+
+# droplet
+git pull
+docker compose pull
+docker compose up -d --no-build      # never build on the droplet
+# pin or roll back:  IMAGE_TAG=<git-sha> docker compose up -d --no-build
+```
+
+The first push creates private packages. Either make them public (GitHub profile → Packages → package settings → Change visibility; safe, `.env` files are excluded by `.dockerignore`) or run `docker login ghcr.io` on the droplet with a `read:packages` PAT. Only the git history and config are in the repo; the droplet still needs `git pull` for compose, nginx and searxng files.
+
 ---
 
 ## Key domain models
