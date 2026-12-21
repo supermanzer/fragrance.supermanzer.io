@@ -6,18 +6,21 @@ from django.utils.encoding import force_str
 from django.utils.http import urlsafe_base64_decode
 from rest_framework import serializers
 
-from .grounding import source_url_or_empty
+from .dedup import normalize_label
+from .grounding import MAX_NAME_CHARS, clean_identity, source_url_or_empty
 from .models import (
     FRAGRANCE_STATUSES,
     MAX_COLLECTION_SIZE,
     Fragrance,
     FragranceConfig,
+    FragranceEvaluation,
     Plan,
     PreferenceProfile,
     Recommendation,
     RecommendationRun,
 )
 from .recipient import delivery_fields
+from .search import sanitize_query
 from .services import MAX_RUN_DAY_OF_MONTH, MAX_RUN_RETRIES, resolve_beta_invite_signup
 from .slugs import has_identity, slugify_house, slugify_name
 
@@ -329,3 +332,98 @@ class RecommendationRunSerializer(serializers.ModelSerializer):
         if not (request is not None and request.user.is_staff):
             data['error_message'] = ''
         return data
+
+
+EVALUATION_FAILED_DETAIL = "The evaluation could not be completed. Please try again."
+
+
+class FragranceEvaluationSerializer(serializers.ModelSerializer):
+    """
+    Read-only. `error_message` is a fixed sentence for the owner of a failed row, and the
+    recorded (sanitized) text only for staff, as with RecommendationRunSerializer. `would_enjoy`
+    is null until a verdict exists. `profile_missing` is true when the verdict was reached from
+    the collection alone. `collection_match` names the Fragrance behind `already_in_collection`.
+    """
+
+    would_enjoy = serializers.SerializerMethodField()
+    error_message = serializers.SerializerMethodField()
+    collection_match = serializers.SerializerMethodField()
+
+    class Meta:
+        model = FragranceEvaluation
+        fields = [
+            'id',
+            'query',
+            'status',
+            'candidates',
+            'name',
+            'house',
+            'source_url',
+            'description_grounded',
+            'would_enjoy',
+            'enjoy_reasoning',
+            'summary',
+            'is_duplicative',
+            'duplicates',
+            'already_in_collection',
+            'collection_match',
+            'previously_recommended',
+            'profile_missing',
+            'error_message',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_would_enjoy(self, obj: FragranceEvaluation) -> str | None:
+        return obj.would_enjoy or None
+
+    def get_error_message(self, obj: FragranceEvaluation) -> str:
+        if obj.status != 'failed':
+            return ''
+        request = self.context.get('request')
+        if request is not None and getattr(request.user, 'is_staff', False):
+            return obj.error_message
+        return EVALUATION_FAILED_DETAIL
+
+    def get_collection_match(self, obj: FragranceEvaluation) -> dict | None:
+        match = obj.collection_match
+        if match is None:
+            return None
+        return {'fragrance_id': match.id, 'name': match.name, 'house': match.house}
+
+
+class EvaluationCreateSerializer(serializers.Serializer):
+    MAX_QUERY_CHARS = 200
+
+    query = serializers.CharField(min_length=2, max_length=MAX_QUERY_CHARS)
+
+    def validate_query(self, value: str) -> str:
+        cleaned = normalize_label(value, max_chars=self.MAX_QUERY_CHARS)
+        # What is searched is the sanitized form: a query made only of search-engine
+        # commands ("!g", ":fr") has nothing left to look up.
+        if len(sanitize_query(query=cleaned)) < 2:
+            raise serializers.ValidationError("Enter the name of a fragrance.")
+        return cleaned
+
+
+class EvaluationManualEntrySerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=MAX_NAME_CHARS)
+    house = serializers.CharField(max_length=MAX_NAME_CHARS, required=False, allow_blank=True, default="")
+
+    def validate(self, attrs: dict) -> dict:
+        name, house, problem = clean_identity(name=attrs["name"], house=attrs.get("house", ""))
+        if problem is not None:
+            raise serializers.ValidationError({"name": ["Enter a plain fragrance name and house."]})
+        return {"name": name, "house": house}
+
+
+class EvaluationConfirmSerializer(serializers.Serializer):
+    """Exactly one of candidate_index (an option from the lookup) or manual {name, house}."""
+
+    candidate_index = serializers.IntegerField(required=False, min_value=0)
+    manual = EvaluationManualEntrySerializer(required=False)
+
+    def validate(self, attrs: dict) -> dict:
+        if ("candidate_index" in attrs) == ("manual" in attrs):
+            raise serializers.ValidationError("Send either candidate_index or manual.")
+        return attrs

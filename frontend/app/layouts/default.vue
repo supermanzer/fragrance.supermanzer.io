@@ -4,6 +4,7 @@
 
     <v-btn :to="{ path: '/fragrance' }" variant="text" active-color="primary">Collection</v-btn>
     <v-btn :to="{ path: '/runs' }" variant="text" active-color="primary">Runs</v-btn>
+    <v-btn :to="{ path: '/evaluate' }" variant="text" active-color="primary">Evaluate</v-btn>
     <v-btn :to="{ path: '/profile' }" variant="text" active-color="primary">Profile</v-btn>
     <v-btn :to="{ path: '/settings' }" variant="text" active-color="primary">Settings</v-btn>
     <v-btn

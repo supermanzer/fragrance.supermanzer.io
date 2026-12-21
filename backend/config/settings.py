@@ -333,6 +333,28 @@ LOGGING = {
 # SearXNG URL
 SEARXNG_URL = config("SEARXNG_URL", default="http://searxng:8080")
 
+
+def _parse_evaluation_daily_cap(raw: str | None) -> int | None:
+    """
+    EVALUATION_DAILY_CAP: unset or blank means no cap (None); otherwise a
+    non-negative integer N (0 blocks every evaluation). Anything else fails
+    startup, because a typo silently read as "no cap" would remove the limit
+    the operator thought they had set.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ImproperlyConfigured(
+            "EVALUATION_DAILY_CAP must be unset/blank (no cap) or a non-negative integer."
+        )
+    return int(text)
+
+
+# Per-user fragrance evaluations per rolling 24 h; None = not enforced. Read at call time by
+# services.evaluation_allowed.
+EVALUATION_DAILY_CAP = _parse_evaluation_daily_cap(config("EVALUATION_DAILY_CAP", default=""))
+
 # Django REST Framework JWT Auth
 # https://docs.celeryq.dev/en/latest/django/first-steps-with-django.html
 REST_FRAMEWORK = {
@@ -377,6 +399,9 @@ REST_FRAMEWORK = {
         "receipt-resend": "5/hour",
         # Public, unauthenticated, keyed on client IP; same class as revert-email.
         "confirm-recipient": "10/min",
+        # Creating and confirming a fragrance evaluation (each starts a search and model calls);
+        # polling and history reads are not throttled.
+        "evaluate": "10/min",
     },
     # DRF's default SimpleMetadata answers OPTIONS for any caller, including
     # AllowAny views, by cloning the request per unsafe method and including

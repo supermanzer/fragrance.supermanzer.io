@@ -11,6 +11,7 @@ from .views import (
     BillingSubscriptionView,
     ExportCollectionView,
     FragranceConfigView,
+    FragranceEvaluationViewSet,
     FragranceViewSet,
     ImportCollectionView,
     PreferenceProfileHistoryView,
@@ -31,6 +32,7 @@ from .views import (
 router = DefaultRouter()
 router.register('collection', FragranceViewSet, basename='fragrance')
 router.register('runs', RecommendationRunViewSet, basename='run')
+router.register('evaluations', FragranceEvaluationViewSet, basename='evaluation')
 
 urlpatterns = router.urls + [
     path('beta/signup/', BetaSignupView.as_view(), name='beta-signup'),

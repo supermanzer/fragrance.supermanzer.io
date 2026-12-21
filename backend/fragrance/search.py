@@ -126,6 +126,9 @@ def _bounded_result(result: dict) -> dict:
     }
 
 
+bounded_result = _bounded_result
+
+
 def _strip_site_operators(text: str) -> str:
     """Model-derived angle text must not add or override the `site:` filter of the source query."""
     return " ".join(w for w in text.split() if not w.lower().startswith("site:"))

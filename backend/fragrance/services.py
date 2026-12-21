@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import timezone as dt_timezone
 from typing import Literal
@@ -25,6 +26,7 @@ from .models import (
     BetaSignup,
     Fragrance,
     FragranceConfig,
+    FragranceEvaluation,
     Plan,
     PriceChangeNotice,
     Recommendation,
@@ -1262,3 +1264,103 @@ def _retry_verdict(
     if run.attempt > MAX_RUN_RETRIES or retry_at >= run.triggered_at + period:
         return "exhausted"
     return "scheduled"
+
+
+# ---------------------------------------------------------------------------
+# Fragrance evaluations: quota and the one-in-flight guard
+# ---------------------------------------------------------------------------
+
+EVALUATION_WINDOW = timedelta(hours=24)
+
+# looking_up / evaluating are the states a worker is (supposed to be) busy in.
+# awaiting_confirmation waits on the user, so it never blocks a new search.
+EVALUATION_IN_FLIGHT_STATUSES = ("looking_up", "evaluating")
+
+# Longer than both evaluation tasks' time limits: a row still in flight after this
+# lost its worker, and must stop blocking the user.
+EVALUATION_IN_FLIGHT_MAX_AGE = timedelta(minutes=15)
+
+EVALUATION_STALE_MESSAGE = "The evaluation did not finish (worker restarted or timed out)."
+
+# A task still queued after this is dropped by the worker. Must stay below
+# EVALUATION_IN_FLIGHT_MAX_AGE so the row is failed by the sweep rather than run late.
+EVALUATION_QUEUE_EXPIRES_SECONDS = 600
+
+
+@dataclass(frozen=True)
+class QuotaResult:
+    """
+    `limit` is None when no cap is enforced; `used` is then 0 because nothing is counted.
+    `resets_at` is when the oldest counted evaluation leaves the window and a slot frees; None
+    when no slot ever frees by waiting (no cap, or a cap of 0) or the user is under the cap.
+    """
+
+    allowed: bool
+    limit: int | None
+    used: int
+    resets_at: datetime | None
+
+
+class EvaluationInProgress(Exception):
+    pass
+
+
+class EvaluationQuotaExceeded(Exception):
+    def __init__(self, *, quota: QuotaResult) -> None:
+        super().__init__("Evaluation quota exhausted for this window.")
+        self.quota = quota
+
+
+def evaluation_allowed(*, user: User) -> QuotaResult:
+    """
+    The only place evaluation quota logic lives. settings.EVALUATION_DAILY_CAP None
+    enforces nothing; an integer N allows N evaluations per rolling 24 h, counted from
+    FragranceEvaluation.created_at, failed rows included (so a failing retry loop cannot
+    be spammed past the cap). 0 blocks everything.
+    """
+    limit: int | None = settings.EVALUATION_DAILY_CAP
+    if limit is None:
+        return QuotaResult(allowed=True, limit=None, used=0, resets_at=None)
+    window_start = timezone.now() - EVALUATION_WINDOW
+    counted = list(
+        FragranceEvaluation.objects.filter(user=user, created_at__gt=window_start)
+        .order_by("created_at")
+        .values_list("created_at", flat=True)
+    )
+    used = len(counted)
+    if used < limit:
+        return QuotaResult(allowed=True, limit=limit, used=used, resets_at=None)
+    # The (used - limit + 1)-th oldest row leaving the window brings the count under the cap.
+    resets_at = counted[used - limit] + EVALUATION_WINDOW if limit > 0 else None
+    return QuotaResult(allowed=False, limit=limit, used=used, resets_at=resets_at)
+
+
+def fail_stale_evaluations(*, user: User) -> int:
+    """
+    Fails this user's in-flight rows that outlived EVALUATION_IN_FLIGHT_MAX_AGE (lost worker,
+    or expired in the queue). Counts hidden rows too: they still hold the in-flight guard.
+    """
+    return FragranceEvaluation.objects.filter(
+        user=user,
+        status__in=EVALUATION_IN_FLIGHT_STATUSES,
+        state_changed_at__lte=timezone.now() - EVALUATION_IN_FLIGHT_MAX_AGE,
+    ).update(status="failed", error_message=EVALUATION_STALE_MESSAGE)
+
+
+def create_evaluation(*, user: User, query: str) -> FragranceEvaluation:
+    """
+    Raises EvaluationInProgress or EvaluationQuotaExceeded; otherwise returns a new
+    'looking_up' row. Serialised per user by a row lock on the User, so two concurrent
+    requests cannot both pass the in-flight guard or the quota count.
+    """
+    with transaction.atomic():
+        User.objects.select_for_update().get(pk=user.pk)
+        fail_stale_evaluations(user=user)
+        if FragranceEvaluation.objects.filter(
+            user=user, status__in=EVALUATION_IN_FLIGHT_STATUSES
+        ).exists():
+            raise EvaluationInProgress()
+        quota = evaluation_allowed(user=user)
+        if not quota.allowed:
+            raise EvaluationQuotaExceeded(quota=quota)
+        return FragranceEvaluation.objects.create(user=user, query=query, status="looking_up")

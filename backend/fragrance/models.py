@@ -50,6 +50,22 @@ BILLING_INTERVALS = [
 ]
 
 
+EVALUATION_STATUSES = [
+    ("looking_up", "Looking up"),
+    ("awaiting_confirmation", "Awaiting confirmation"),
+    ("evaluating", "Evaluating"),
+    ("done", "Done"),
+    ("failed", "Failed"),
+]
+
+
+EVALUATION_VERDICTS = [
+    ("likely", "Likely"),
+    ("maybe", "Maybe"),
+    ("unlikely", "Unlikely"),
+]
+
+
 EMAIL_STATUSES = [
     ("pending", "Pending"),
     ("sent", "Sent"),
@@ -626,6 +642,71 @@ class Fragrance(IdentitySlugMixin, models.Model):
                 fields=["user", "name_slug", "house_slug"],
                 name="unique_fragrance_identity_per_user",
             ),
+        ]
+
+
+class FragranceEvaluation(IdentitySlugMixin, models.Model):
+    """
+    One "would I like this fragrance?" check. A small state machine
+    (looking_up -> awaiting_confirmation -> evaluating -> done, any step may
+    end in failed) driven by two Celery tasks and polled by the frontend.
+
+    `candidates` are what the lookup found; the confirm request names one by
+    index, so the identity and description that reach the model prompt are
+    always server-derived. Not a Recommendation: an evaluation never feeds the
+    pipeline's dedup guard.
+    """
+
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="evaluations"
+    )
+    query = models.CharField(max_length=200)  # raw user text, display only
+    status = models.CharField(
+        max_length=25, choices=EVALUATION_STATUSES, default="looking_up"
+    )
+    candidates = models.JSONField(default=list, blank=True)
+    # Set on confirm. Blank until then, which IdentitySlugMixin slugs to "".
+    name = models.CharField(max_length=255, blank=True)
+    house = models.CharField(max_length=255, blank=True)
+    source_url = models.URLField(blank=True)
+    description = models.TextField(blank=True)  # the confirmed candidate's snippet
+    description_grounded = models.BooleanField(default=False)
+    profile = models.ForeignKey(
+        PreferenceProfile, on_delete=models.SET_NULL, null=True, blank=True
+    )
+    profile_missing = models.BooleanField(default=False)
+    would_enjoy = models.CharField(max_length=10, choices=EVALUATION_VERDICTS, blank=True)
+    enjoy_reasoning = models.TextField(blank=True)
+    summary = models.TextField(blank=True)
+    is_duplicative = models.BooleanField(default=False)
+    # [{fragrance_id, name, house, overlap, reason}], name/house as they were when evaluated.
+    duplicates = models.JSONField(default=list, blank=True)
+    # Pre-check, no model call: the Fragrance status when the confirmed identity is already in
+    # the collection, else null.
+    already_in_collection = models.CharField(
+        max_length=10, choices=FRAGRANCE_STATUSES, null=True, blank=True
+    )
+    collection_match = models.ForeignKey(
+        Fragrance, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    previously_recommended = models.BooleanField(default=False)
+    provider_family = models.CharField(
+        max_length=20, choices=AI_PROVIDER_FAMILIES, blank=True
+    )
+    provider_model_id = models.CharField(max_length=255, blank=True)
+    celery_task_id = models.CharField(max_length=255, blank=True)
+    error_message = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    # Last status change; the in-flight guard measures a stuck row from here, since a row can
+    # wait in awaiting_confirmation for as long as the user likes.
+    state_changed_at = models.DateTimeField(default=timezone.now)
+    # The user's "delete". The row stays so quota (created_at count) and the in-flight guard
+    # keep seeing it; only the API's queryset hides it.
+    hidden_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["user", "created_at"], name="evaluation_user_created_idx"),
         ]
 
 

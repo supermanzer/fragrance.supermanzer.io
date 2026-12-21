@@ -21,7 +21,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from kombu.exceptions import OperationalError
-from rest_framework import generics, permissions, status, viewsets
+from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.fields import DateTimeField as DRFDateTimeField
 from rest_framework.exceptions import APIException, NotFound, ParseError, Throttled, ValidationError
@@ -39,6 +39,7 @@ from .models import (
     BetaSignup,
     Fragrance,
     FragranceConfig,
+    FragranceEvaluation,
     PreferenceProfile,
     Recommendation,
     RecommendationRun,
@@ -52,7 +53,10 @@ from .serializers import (
     ChangePasswordSerializer,
     ChangePlanSerializer,
     CheckoutCreateSerializer,
+    EvaluationConfirmSerializer,
+    EvaluationCreateSerializer,
     FragranceConfigSerializer,
+    FragranceEvaluationSerializer,
     FragranceSerializer,
     PasswordResetConfirmSerializer,
     PasswordResetRequestSerializer,
@@ -63,12 +67,18 @@ from .serializers import (
     RecommendationSerializer,
 )
 from .services import (
+    EVALUATION_IN_FLIGHT_STATUSES,
+    EVALUATION_QUEUE_EXPIRES_SECONDS,
     BetaInviteTokenAlreadyUsedError,
     BetaInviteTokenInvalidError,
+    EvaluationInProgress,
+    EvaluationQuotaExceeded,
     QuotaExceeded,
     RatingConflict,
     RunInProgress,
     apply_recommendation_rating,
+    create_evaluation,
+    fail_stale_evaluations,
     get_client_ip,
     get_or_create_fragrance_config,
     has_completed_run,
@@ -1477,6 +1487,204 @@ class RecommendationRunViewSet(viewsets.ReadOnlyModelViewSet):
         run.celery_task_id = task.id
         run.save(update_fields=["celery_task_id"])
         return Response({"run_id": run.id}, status=status.HTTP_202_ACCEPTED)  # ty: ignore[unresolved-attribute]
+
+
+EVALUATION_HISTORY_LIMIT = 100
+
+_EVALUATION_QUEUE_FAILED = "Could not queue the evaluation; please try again shortly."
+
+
+class FragranceEvaluationViewSet(
+    RateLimitedBodyMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
+    """
+    A user's fragrance evaluations. Starting one (POST /) and confirming an option
+    (POST /<id>/confirm/) spend a search and model calls, so they need an active
+    subscription (staff exempt) and are throttled; reading, polling and deleting do not.
+    Every query is scoped to request.user, so another user's id is a 404.
+    """
+
+    serializer_class = FragranceEvaluationSerializer
+    throttle_scope = "evaluate"
+    lookup_value_regex = r"[0-9]+"
+
+    def get_permissions(self):
+        if self.action in ("create", "confirm"):
+            return [HasActiveSubscriptionOrReadOnly()]
+        return [permissions.IsAuthenticated()]
+
+    def get_throttles(self):
+        if self.action in ("create", "confirm"):
+            return [FailOpenScopedRateThrottle()]
+        return []
+
+    def get_queryset(self):
+        return (
+            FragranceEvaluation.objects.filter(  # ty: ignore[unresolved-attribute]
+                user=self.request.user, hidden_at__isnull=True
+            )
+            .select_related("collection_match")
+            .order_by("-created_at", "-id")
+        )
+
+    def initial(self, request: Request, *args: object, **kwargs: object) -> None:
+        super().initial(request, *args, **kwargs)
+        if self.action in ("list", "retrieve"):
+            fail_stale_evaluations(user=request.user)
+
+    def destroy(self, request: Request, *args: object, **kwargs: object) -> Response:
+        instance = self.get_object()
+        if instance.status in ("looking_up", "evaluating"):
+            return Response(
+                {
+                    "code": "evaluation_in_progress",
+                    "detail": "This evaluation is still running. Wait for it to finish before deleting it.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        self.perform_destroy(instance)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_destroy(self, instance: FragranceEvaluation) -> None:
+        instance.hidden_at = timezone.now()
+        instance.save(update_fields=["hidden_at"])
+
+    def list(self, request: Request) -> Response:
+        serializer = self.get_serializer(self.get_queryset()[:EVALUATION_HISTORY_LIMIT], many=True)
+        return Response(serializer.data)
+
+    def create(self, request: Request) -> Response:
+        from fragrance.tasks import lookup_evaluation_candidates
+
+        serializer = EvaluationCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            evaluation = create_evaluation(user=request.user, query=serializer.validated_data["query"])
+        except EvaluationInProgress:
+            return Response(
+                {
+                    "code": "evaluation_in_progress",
+                    "detail": "An evaluation is already in progress. Wait for it to finish.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        except EvaluationQuotaExceeded as exc:
+            return Response(
+                {
+                    "code": "evaluation_quota_exceeded",
+                    "detail": "You have used all of your evaluations for now.",
+                    "limit": exc.quota.limit,
+                    "used": exc.quota.used,
+                    "resets_at": exc.quota.resets_at,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        try:
+            task = lookup_evaluation_candidates.apply_async(
+                kwargs={"evaluation_id": evaluation.id, "user_id": request.user.id},  # ty: ignore[unresolved-attribute]
+                expires=EVALUATION_QUEUE_EXPIRES_SECONDS,
+            )
+        except OperationalError:
+            return self._queue_failed(evaluation=evaluation)
+        evaluation.celery_task_id = task.id
+        evaluation.save(update_fields=["celery_task_id"])
+        return Response(self.get_serializer(evaluation).data, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=["post"])
+    def confirm(self, request: Request, pk: str | None = None) -> Response:
+        from fragrance.tasks import evaluate_confirmed_fragrance
+
+        serializer = EvaluationConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        chosen = serializer.validated_data
+        with transaction.atomic():
+            # Same per-user lock as create_evaluation, so two confirms cannot both pass the guard.
+            User.objects.select_for_update().get(pk=request.user.pk)
+            evaluation = (
+                FragranceEvaluation.objects.select_for_update()  # ty: ignore[unresolved-attribute]
+                .filter(pk=pk, user=request.user, hidden_at__isnull=True)
+                .first()
+            )
+            if evaluation is None:
+                raise NotFound()
+            if evaluation.status != "awaiting_confirmation":
+                return Response(
+                    {
+                        "code": "invalid_state",
+                        "detail": "This evaluation is not waiting for a selection.",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            fail_stale_evaluations(user=request.user)
+            if (
+                FragranceEvaluation.objects.filter(  # ty: ignore[unresolved-attribute]
+                    user=request.user, status__in=EVALUATION_IN_FLIGHT_STATUSES
+                )
+                .exclude(pk=evaluation.pk)
+                .exists()
+            ):
+                return Response(
+                    {
+                        "code": "evaluation_in_progress",
+                        "detail": "An evaluation is already in progress. Wait for it to finish.",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if "candidate_index" in chosen:
+                index = chosen["candidate_index"]
+                if index >= len(evaluation.candidates):
+                    raise ValidationError({"candidate_index": ["That is not one of the options."]})
+                option = evaluation.candidates[index]
+                evaluation.name = option["name"]
+                evaluation.house = option["house"]
+                evaluation.source_url = option["source_url"]
+                evaluation.description = option["snippet"]
+                evaluation.description_grounded = bool(option["snippet"])
+            else:
+                evaluation.name = chosen["manual"]["name"]
+                evaluation.house = chosen["manual"]["house"]
+                evaluation.source_url = ""
+                evaluation.description = ""
+                evaluation.description_grounded = False
+            evaluation.status = "evaluating"
+            evaluation.state_changed_at = timezone.now()
+            evaluation.save()
+        try:
+            task = evaluate_confirmed_fragrance.apply_async(
+                kwargs={"evaluation_id": evaluation.id, "user_id": request.user.id},
+                expires=EVALUATION_QUEUE_EXPIRES_SECONDS,
+            )
+        except OperationalError:
+            return self._queue_unavailable(evaluation=evaluation)
+        evaluation.celery_task_id = task.id
+        evaluation.save(update_fields=["celery_task_id"])
+        return Response(self.get_serializer(evaluation).data, status=status.HTTP_202_ACCEPTED)
+
+    def _queue_unavailable(self, *, evaluation: FragranceEvaluation) -> Response:
+        # The lookup result and the quota slot are still good: let the user press confirm again.
+        evaluation.status = "awaiting_confirmation"  # ty: ignore[invalid-assignment]
+        evaluation.name = ""  # ty: ignore[invalid-assignment]
+        evaluation.house = ""  # ty: ignore[invalid-assignment]
+        evaluation.source_url = ""  # ty: ignore[invalid-assignment]
+        evaluation.description = ""  # ty: ignore[invalid-assignment]
+        evaluation.description_grounded = False  # ty: ignore[invalid-assignment]
+        evaluation.save(
+            update_fields=[
+                "status", "name", "house", "source_url", "description", "description_grounded",
+            ]
+        )
+        return Response({"detail": _EVALUATION_QUEUE_FAILED}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    def _queue_failed(self, *, evaluation: FragranceEvaluation) -> Response:
+        # A row left in flight would block this user's next evaluation.
+        evaluation.status = "failed"  # ty: ignore[invalid-assignment]
+        evaluation.error_message = _EVALUATION_QUEUE_FAILED  # ty: ignore[invalid-assignment]
+        evaluation.save(update_fields=["status", "error_message"])
+        return Response({"detail": _EVALUATION_QUEUE_FAILED}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
 class RevertEmailView(APIView):

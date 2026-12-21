@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, NoReturn
 
+import requests
 from celery import shared_task
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 from django.conf import settings
@@ -45,6 +46,7 @@ from .deadline import (
     deadline_passed,
     start_deadline,
 )
+from .evaluation import EVALUATION_DEADLINE_SECONDS, fail_evaluation, run_evaluation, run_lookup
 from .grounding import source_url_or_empty
 from .llm import (
     DedupExhaustedError,
@@ -326,6 +328,59 @@ def monthly_fragrance_run(
         _raise_sanitized(exc=exc)
     finally:
         clear_deadline()
+
+
+EVALUATION_SEARCH_FAILED_MESSAGE = "The fragrance search is unavailable right now."
+
+
+def _run_evaluation_step(*, step: Any, evaluation_id: int, user_id: int) -> None:
+    """
+    Shared shell of both evaluation tasks. No Celery retries: a failure is recorded on the
+    row (sanitized, it is shown to staff) and the user starts a new evaluation, which counts
+    against the quota like any other.
+    """
+    start_deadline(seconds=EVALUATION_DEADLINE_SECONDS)
+    try:
+        step(evaluation_id=evaluation_id, user_id=user_id)
+    except SoftTimeLimitExceeded:
+        fail_evaluation(
+            evaluation_id=evaluation_id, user_id=user_id, error_message=STALE_RUN_TIMEOUT_MESSAGE
+        )
+        logger.exception("evaluation %s for user %s exceeded its soft time limit", evaluation_id, user_id)
+    except Exception as exc:
+        if deadline_passed():
+            message = log_detail = STALE_RUN_TIMEOUT_MESSAGE
+        elif isinstance(exc, requests.RequestException):
+            # requests puts the full request URL, query text included, in its messages.
+            message = log_detail = EVALUATION_SEARCH_FAILED_MESSAGE
+        else:
+            log_detail = sanitize_sdk_error_message(exc=exc)
+            # Fixed SDK messages are safe to store; anything else could carry arbitrary
+            # text, so only the class name reaches the row (the log keeps the detail).
+            message = log_detail if log_detail != str(exc) else type(exc).__name__
+        logger.error(
+            "evaluation %s for user %s failed (%s, provider config_error=%s): %s",
+            evaluation_id, user_id, type(exc).__name__,
+            isinstance(exc, NON_RETRYABLE_CONFIG_EXCEPTIONS), log_detail,
+            exc_info=sanitized_exc_info(
+                exc=exc, drop_message=isinstance(exc, requests.RequestException)
+            ),
+        )
+        fail_evaluation(evaluation_id=evaluation_id, user_id=user_id, error_message=message)
+    finally:
+        clear_deadline()
+
+
+# soft 300 / hard 330 for both: lookup is one search (30 s) and one model call (90 s); an
+# evaluation is a search, then up to two model calls.
+@shared_task(bind=True, max_retries=0, soft_time_limit=300, time_limit=330)
+def lookup_evaluation_candidates(self: 'lookup_evaluation_candidates', evaluation_id: int, user_id: int) -> None:
+    _run_evaluation_step(step=run_lookup, evaluation_id=evaluation_id, user_id=user_id)
+
+
+@shared_task(bind=True, max_retries=0, soft_time_limit=300, time_limit=330)
+def evaluate_confirmed_fragrance(self: 'evaluate_confirmed_fragrance', evaluation_id: int, user_id: int) -> None:
+    _run_evaluation_step(step=run_evaluation, evaluation_id=evaluation_id, user_id=user_id)
 
 
 # soft 300 / hard 330: one attempt may be 2-3 background Stripe calls (~84s
