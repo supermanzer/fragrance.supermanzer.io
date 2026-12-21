@@ -86,6 +86,8 @@
       </VFadeTransition>
     </div>
 
+    <FragranceSearch class="mb-8" />
+
     <RunStatusNotice
       v-if="!loading && !error && runs.length"
       :kind="noticeKind === 'none' ? null : noticeKind"
@@ -215,6 +217,7 @@
       >
         <VExpansionPanel
           v-for="run in runs"
+          :id="`run-${run.id}`"
           :key="run.id"
         >
           <VExpansionPanelTitle>
@@ -392,93 +395,12 @@
                   :key="pick.id"
                 >
                   <VDivider v-if="index > 0" class="my-2" />
-                  <div
-                    class="pl-4 py-3"
-                    style="border-left: 3px solid rgb(var(--v-theme-secondary))"
-                  >
-                    <p class="text-h6 font-weight-medium mb-0">{{ pick.name }}</p>
-                    <p class="text-body-2 text-medium-emphasis mt-1">{{ pick.house }}</p>
-                    <div class="d-flex ga-2 mt-2">
-                      <VBtn
-                        size="small"
-                        variant="text"
-                        prepend-icon="mdi-text"
-                        @click="toggleRationale(pick.id)"
-                      >
-                        {{ openRationales.has(pick.id) ? 'Hide rationale' : 'Read rationale' }}
-                      </VBtn>
-                      <VBtn
-                        v-if="safeHttpUrl(pick.search_source_url)"
-                        size="small"
-                        variant="text"
-                        prepend-icon="mdi-open-in-new"
-                        :href="safeHttpUrl(pick.search_source_url) ?? undefined"
-                        target="_blank"
-                        rel="noopener"
-                      >
-                        Source
-                      </VBtn>
-                    </div>
-                    <VExpandTransition>
-                      <p
-                        v-if="openRationales.has(pick.id)"
-                        class="text-body-2 mt-3"
-                        style="max-width: 640px"
-                      >
-                        {{ pick.rationale }}
-                      </p>
-                    </VExpandTransition>
-
-                    <VFadeTransition mode="out-in">
-                      <VChip
-                        v-if="pick.rating"
-                        key="rated"
-                        size="small"
-                        variant="tonal"
-                        :color="statusColor(pick.rating)"
-                        :prepend-icon="ratingIcon(pick.rating)"
-                        class="mt-3"
-                      >
-                        Marked as {{ ratingLabel(pick.rating) }}
-                      </VChip>
-                      <div
-                        v-else
-                        key="unrated"
-                        class="d-flex ga-2 flex-wrap mt-3"
-                      >
-                        <VBtn
-                          size="small"
-                          variant="text"
-                          prepend-icon="mdi-cash"
-                          :loading="ratingInFlight.get(pick.id) === 'own'"
-                          :disabled="ratingInFlight.has(pick.id) && ratingInFlight.get(pick.id) !== 'own'"
-                          @click="handleRate(pick, 'own')"
-                        >
-                          Bought it
-                        </VBtn>
-                        <VBtn
-                          size="small"
-                          variant="text"
-                          prepend-icon="mdi-thumb-up"
-                          :loading="ratingInFlight.get(pick.id) === 'like'"
-                          :disabled="ratingInFlight.has(pick.id) && ratingInFlight.get(pick.id) !== 'like'"
-                          @click="handleRate(pick, 'like')"
-                        >
-                          Liked it
-                        </VBtn>
-                        <VBtn
-                          size="small"
-                          variant="text"
-                          prepend-icon="mdi-thumb-down"
-                          :loading="ratingInFlight.get(pick.id) === 'dislike'"
-                          :disabled="ratingInFlight.has(pick.id) && ratingInFlight.get(pick.id) !== 'dislike'"
-                          @click="handleRate(pick, 'dislike')"
-                        >
-                          Didn't like it
-                        </VBtn>
-                      </div>
-                    </VFadeTransition>
-                  </div>
+                  <PickCard
+                    :pick="pick"
+                    :rating-in-flight="ratingInFlight.get(pick.id) ?? null"
+                    :highlighted="highlightedPick === pick.id"
+                    @rate="handleRate"
+                  />
                 </template>
               </div>
             </template>
@@ -506,7 +428,9 @@
 <script setup lang="ts">
 import { useRuns, type Recommendation, type RecommendationRun } from '~/composables/useRuns'
 import { isSubscriptionRequired } from '~/composables/useApi'
-import { ratingLabel, ratingIcon, statusColor, type RatingAction } from '~/utils/rating'
+import { useGoTo } from 'vuetify'
+import type { RatingAction } from '~/utils/rating'
+import { prefersReducedMotion } from '~/utils/browse'
 
 const {
   runs,
@@ -519,7 +443,7 @@ const {
   fetchRuns,
   triggerRun,
   resendEmail,
-  rateRecommendation,
+  ratePick,
 } = useRuns()
 const {
   isLapsed,
@@ -544,11 +468,6 @@ const retryBlocksStaff = computed(
   () => isStaff.value && runs.value.some(isRetryBlocking),
 )
 const retryBlockNote = 'A retry is scheduled; Run now is unavailable until it finishes.'
-
-function safeHttpUrl(url: string | null | undefined): string | null {
-  if (!url) return null
-  return /^https?:\/\//i.test(url.trim()) ? url.trim() : null
-}
 
 const triggerReason = computed(() => 'A run is already in progress')
 
@@ -625,10 +544,53 @@ function failedSentence(run: RecommendationRun): string {
 }
 
 const openPanels = ref<number[]>([0])
-const openRationales = ref<Set<number>>(new Set())
+const highlightedPick = ref<number | null>(null)
+const ready = ref(false)
+const route = useRoute()
+const router = useRouter()
+const goTo = useGoTo()
 const snackbar = ref<{ message: string; color: 'success' | 'error' | 'info' } | null>(null)
 
-onMounted(fetchRuns)
+onMounted(async () => {
+  await fetchRuns()
+  ready.value = true
+})
+
+// Deep link from search or the A-Z page: /runs?run=<id>[&pick=<id>]. Runs only after the
+// first load, and again whenever the query changes while already on this page.
+watch(
+  () => [ready.value, route.query.run, route.query.pick] as const,
+  ([isReady, runParam, pickParam]) => {
+    if (!isReady || runParam === undefined) return
+    void applyDeepLink(String(runParam), pickParam === undefined ? null : String(pickParam))
+  },
+  { immediate: true },
+)
+
+async function applyDeepLink(runParam: string, pickParam: string | null): Promise<void> {
+  const runId = /^\d+$/.test(runParam) ? Number(runParam) : NaN
+  const index = runs.value.findIndex(r => r.id === runId)
+  // Clear the query first so a refresh or back-navigation does not repeat the jump.
+  await router.replace({ query: {} })
+  if (index === -1) {
+    snackbar.value = { message: 'That run is no longer in your list.', color: 'info' }
+    return
+  }
+  const reduced = prefersReducedMotion()
+  openPanels.value = [index]
+  await nextTick()
+  // The panel takes ~250ms to expand; scrolling earlier lands short of the target.
+  if (!reduced) await new Promise(resolve => setTimeout(resolve, 260))
+  await goTo(`#run-${runId}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
+
+  const pickId = pickParam !== null && /^\d+$/.test(pickParam) ? Number(pickParam) : null
+  if (pickId !== null && runs.value[index]?.picks.some(p => p.id === pickId)) {
+    highlightedPick.value = pickId
+    setTimeout(() => {
+      if (highlightedPick.value === pickId) highlightedPick.value = null
+    }, 2500)
+  }
+}
 
 // Announce only the two transitions a customer can act on, and only when they happen
 // while the page is open (the watch is not immediate).
@@ -655,14 +617,6 @@ function formatDate(dateString: string): string {
     month: 'long',
     day: 'numeric',
   })
-}
-
-function toggleRationale(id: number): void {
-  if (openRationales.value.has(id)) {
-    openRationales.value.delete(id)
-  } else {
-    openRationales.value.add(id)
-  }
 }
 
 async function trigger(): Promise<void> {
@@ -711,18 +665,6 @@ async function handleResend(runId: number): Promise<void> {
 }
 
 async function handleRate(pick: Recommendation, action: RatingAction): Promise<void> {
-  try {
-    const result = await rateRecommendation(pick.id, action)
-    if (result.outcome === 'already_rated') {
-      snackbar.value = { message: 'That pick was already rated.', color: 'info' }
-    } else {
-      snackbar.value = {
-        message: `${pick.name} added to your collection as ${ratingLabel(result.action)}.`,
-        color: 'success',
-      }
-    }
-  } catch {
-    snackbar.value = { message: "Couldn't save your rating. Please try again.", color: 'error' }
-  }
+  snackbar.value = await ratePick(pick, action)
 }
 </script>

@@ -576,7 +576,9 @@ class IdentitySlugMixin(models.Model):
     # containers between `migrate` and recreate) must not hit NOT NULL.
     # db_index=False: nothing filters on a slug without `user`, and the
     # Fragrance (user, name_slug, house_slug) unique index serves those
-    # lookups; Recommendation slugs are never queried at all.
+    # lookups. Recommendation slugs are filtered/ordered by browse search and
+    # A-Z ordering, but only after a user= filter narrows to that user's few
+    # dozen rows, so a seq scan is cheap and no index is needed.
     name_slug = models.SlugField(
         max_length=300, allow_unicode=True, blank=True, default="", db_default="",
         db_index=False, editable=False,

@@ -402,6 +402,9 @@ REST_FRAMEWORK = {
         # Creating and confirming a fragrance evaluation (each starts a search and model calls);
         # polling and history reads are not throttled.
         "evaluate": "10/min",
+        # Authenticated, cheap; only guards a runaway typeahead. A 250 ms
+        # debounce can spend ~3 req/s and aborted requests still count.
+        "search": "120/min",
     },
     # DRF's default SimpleMetadata answers OPTIONS for any caller, including
     # AllowAny views, by cloning the request per unsafe method and including

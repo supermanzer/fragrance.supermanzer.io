@@ -27,6 +27,8 @@
       </LapsedGate>
     </div>
 
+    <FragranceSearch class="mb-8" />
+
     <!-- Filtering tabs -->
     <v-tabs
       v-model="activeTab"
@@ -86,9 +88,11 @@
           lg="4"
         >
           <v-card
+            :id="`fragrance-${item.id}`"
             elevation="1"
             rounded="lg"
             height="100%"
+            :border="focusedId === item.id ? 'primary md' : undefined"
             class="d-flex flex-column"
           >
             <v-card-text class="pa-6 flex-grow-1">
@@ -294,6 +298,16 @@
       {{ snackbarText }}
     </v-snackbar>
 
+    <v-snackbar
+      :model-value="!!notFoundNotice"
+      color="info"
+      :timeout="4000"
+      location="bottom"
+      @update:model-value="(v: boolean) => { if (!v) notFoundNotice = null }"
+    >
+      {{ notFoundNotice }}
+    </v-snackbar>
+
     <!-- Add / Edit dialog -->
     <v-dialog v-model="dialog" max-width="480">
       <v-card rounded="xl">
@@ -395,7 +409,9 @@
 import { useFragrance, type Fragrance, type FragranceInput } from '~/composables/useFragrance'
 import { useImport } from '~/composables/useImport'
 import { isSubscriptionRequired } from '~/composables/useApi'
+import { useGoTo } from 'vuetify'
 import { statusColor } from '~/utils/rating'
+import { prefersReducedMotion } from '~/utils/browse'
 
 const { fragrances, loading, hasLoaded, error, fetchFragrances, createFragrance, updateFragrance, deleteFragrance, invalidatePending } = useFragrance()
 const { isLapsed } = useSubscription()
@@ -459,6 +475,46 @@ const filteredEmptyMessage = computed(() => {
 
 watch(activeTab, () => fetchFragrances(activeTabStatus.value))
 onMounted(() => fetchFragrances())
+
+// --- Deep link: /fragrance?focus=<id> (from search) ---
+const route = useRoute()
+const router = useRouter()
+const goTo = useGoTo()
+const focusedId = ref<number | null>(null)
+const notFoundNotice = ref<string | null>(null)
+
+watch(
+  () => [hasLoaded.value, route.query.focus] as const,
+  ([loaded, focusParam]) => {
+    if (!loaded || focusParam === undefined) return
+    void applyFocus(String(focusParam))
+  },
+  { immediate: true },
+)
+
+async function applyFocus(focusParam: string): Promise<void> {
+  const id = /^\d+$/.test(focusParam) ? Number(focusParam) : NaN
+  // Clear the query first so a refresh or back-navigation does not repeat the jump.
+  await router.replace({ query: {} })
+  // The target may be hidden by a status tab, so show everything before looking for it.
+  if (activeTab.value !== '') {
+    activeTab.value = ''
+    // Let the activeTab watcher fire its own fetch first, so the awaited fetch below is the latest.
+    await nextTick()
+  }
+  await fetchFragrances()
+  await nextTick()
+  if (!fragrances.value.some((f) => f.id === id)) {
+    notFoundNotice.value = 'That fragrance is no longer in your collection.'
+    return
+  }
+  const reduced = prefersReducedMotion()
+  focusedId.value = id
+  await goTo(`#fragrance-${id}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
+  setTimeout(() => {
+    if (focusedId.value === id) focusedId.value = null
+  }, 2500)
+}
 
 // --- Add / Edit ---
 const dialog = ref(false)

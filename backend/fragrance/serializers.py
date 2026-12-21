@@ -27,11 +27,22 @@ from .slugs import has_identity, slugify_house, slugify_name
 
 class RecommendationSerializer(serializers.ModelSerializer):
     rating = serializers.SerializerMethodField()
+    run_triggered_at = serializers.DateTimeField(source='run.triggered_at', read_only=True)
 
     class Meta:
         model = Recommendation
-        fields = '__all__'
-        read_only_fields = ['user', 'run']
+        fields = [
+            'id',
+            'run',
+            'run_triggered_at',
+            'name',
+            'house',
+            'status',
+            'rationale',
+            'search_source_url',
+            'rating',
+        ]
+        read_only_fields = fields
 
     def to_representation(self, instance: Recommendation) -> dict:
         # Rows stored before the scheme check may hold a non-http(s) URL.
@@ -427,3 +438,19 @@ class EvaluationConfirmSerializer(serializers.Serializer):
         if ("candidate_index" in attrs) == ("manual" in attrs):
             raise serializers.ValidationError("Send either candidate_index or manual.")
         return attrs
+class SearchRecommendationSerializer(serializers.ModelSerializer):
+    run_triggered_at = serializers.DateTimeField(source='run.triggered_at', read_only=True)
+
+    class Meta:
+        model = Recommendation
+        fields = ['id', 'run', 'run_triggered_at', 'name', 'house', 'status']
+        read_only_fields = fields
+
+
+class SearchCollectionSerializer(serializers.ModelSerializer):
+    """Typeahead payload: deliberately omits `notes`."""
+
+    class Meta:
+        model = Fragrance
+        fields = ['id', 'name', 'house', 'status']
+        read_only_fields = fields

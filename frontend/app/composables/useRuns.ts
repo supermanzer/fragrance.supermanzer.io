@@ -1,20 +1,17 @@
 import { useApi, isAuthError } from '~/composables/useApi'
+import { useRating } from '~/composables/useRating'
 import type { RatingAction } from '~/utils/rating'
 
 export interface Recommendation {
   id: number
   run: number
+  run_triggered_at: string
   name: string
   house: string
   status: 'confirmed' | 'replaced'
   rationale: string
   search_source_url: string
   rating: RatingAction | null
-}
-
-export interface RateOutcome {
-  outcome: 'created' | 'already_rated'
-  action: RatingAction
 }
 
 export interface RunRetry {
@@ -54,7 +51,6 @@ export function useRuns() {
   const polling = ref<ReturnType<typeof setInterval> | null>(null)
   const pollCount = ref(0)
   const resending = ref<Set<number>>(new Set())
-  const ratingInFlight = ref<Map<number, RatingAction>>(new Map())
 
   const hasActiveRun = computed(() =>
     runs.value.some(
@@ -138,34 +134,7 @@ export function useRuns() {
     }
   }
 
-  // rateRecommendation re-throws on genuine failure (network, 400, 404) so the caller
-  // can show the generic-error snackbar; a 409 conflict is not re-thrown because it is
-  // not a failure from the user's perspective — the pick already has a rating, so local
-  // state is patched to reflect the server's existing_action and the caller shows an
-  // info snackbar instead.
-  async function rateRecommendation(pickId: number, action: RatingAction): Promise<RateOutcome> {
-    ratingInFlight.value.set(pickId, action)
-    try {
-      const data = await api<{
-        id: number
-        action: RatingAction
-        name: string
-        house: string
-        already_rated?: boolean
-      }>(`/recommendations/${pickId}/rate/`, { method: 'POST', body: { action } })
-      patchRating(pickId, data.action)
-      return { outcome: data.already_rated ? 'already_rated' : 'created', action: data.action }
-    } catch (err: unknown) {
-      const existingAction = (err as any)?.data?.existing_action as RatingAction | undefined
-      if (existingAction) {
-        patchRating(pickId, existingAction)
-        return { outcome: 'already_rated', action: existingAction }
-      }
-      throw err
-    } finally {
-      ratingInFlight.value.delete(pickId)
-    }
-  }
+  const { ratingInFlight, rateRecommendation, ratePick } = useRating(patchRating)
 
   // A tab left open overnight should show a queued retry that has since run.
   function onVisibilityChange(): void {
@@ -192,6 +161,7 @@ export function useRuns() {
     triggerRun,
     resendEmail,
     rateRecommendation,
+    ratePick,
     stopPolling,
   }
 }

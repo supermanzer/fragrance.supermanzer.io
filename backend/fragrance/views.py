@@ -34,6 +34,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from . import billing, recipient
 from .ai_providers.base import sanitize_sdk_error_message, sanitized_exc_info
+from .browse import SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH, SEARCH_RESULT_CAP, matches_identity
 from .models import (
     MAX_COLLECTION_SIZE,
     BetaSignup,
@@ -65,6 +66,8 @@ from .serializers import (
     RecommendationRatingSerializer,
     RecommendationRunSerializer,
     RecommendationSerializer,
+    SearchCollectionSerializer,
+    SearchRecommendationSerializer,
 )
 from .services import (
     EVALUATION_IN_FLIGHT_STATUSES,
@@ -1340,15 +1343,65 @@ class RecommendationConfirmView(APIView):
 
 
 class RecommendationListView(generics.ListAPIView):
+    """
+    ?ordering=-date (default, newest run first) | name (A-Z on the slug
+    columns, so accents/case are ignored); ?q= filters by name/house;
+    ?include_replaced=true adds replaced picks.
+    """
+
     serializer_class = RecommendationSerializer
 
     def get_queryset(self):
+        params = self.request.query_params
         qs = Recommendation.objects.filter(  # ty: ignore[unresolved-attribute]
             user=self.request.user
-        ).select_related("promoted_fragrance")
-        if self.request.query_params.get("include_replaced") != "true":
+        ).select_related("promoted_fragrance", "run").defer("run__email_html")
+        if params.get("include_replaced") != "true":
             qs = qs.filter(status="confirmed")
-        return qs.order_by("-run__triggered_at")
+        q = params.get("q", "").strip()
+        if q:
+            qs = matches_identity(queryset=qs, q=q[:SEARCH_MAX_LENGTH])
+        if params.get("ordering") == "name":
+            return qs.order_by("name_slug", "house_slug", "id")
+        return qs.order_by("-run__triggered_at", "id")
+
+
+class GlobalSearchView(APIView):
+    """Grouped name/house search over the caller's recommendations and collection."""
+
+    throttle_classes = [FailOpenScopedRateThrottle]
+    throttle_scope = "search"
+
+    def get(self, request: Request) -> Response:
+        q = request.query_params.get("q", "").strip()
+        if len(q) < SEARCH_MIN_LENGTH or len(q) > SEARCH_MAX_LENGTH:
+            return Response(
+                {
+                    "detail": (
+                        f"q must be between {SEARCH_MIN_LENGTH} and "
+                        f"{SEARCH_MAX_LENGTH} characters."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        recommendations = matches_identity(
+            queryset=Recommendation.objects.filter(  # ty: ignore[unresolved-attribute]
+                user=request.user, status="confirmed"
+            ).select_related("run").defer("run__email_html"),
+            q=q,
+        ).order_by("name_slug", "house_slug", "id")[:SEARCH_RESULT_CAP]
+        collection = matches_identity(
+            queryset=Fragrance.objects.filter(user=request.user),  # ty: ignore[unresolved-attribute]
+            q=q,
+        ).order_by("name_slug", "house_slug", "id")[:SEARCH_RESULT_CAP]
+        return Response(
+            {
+                "recommendations": SearchRecommendationSerializer(
+                    recommendations, many=True
+                ).data,
+                "collection": SearchCollectionSerializer(collection, many=True).data,
+            }
+        )
 
 
 class RecommendationRateView(APIView):
