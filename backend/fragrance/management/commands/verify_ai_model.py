@@ -40,6 +40,17 @@ class Command(BaseCommand):
         )
         parser.add_argument("model_id", help="Provider-specific model identifier")
         parser.add_argument(
+            "--structured-output-format",
+            action="store_true",
+            dest="structured_output_format",
+            help=(
+                "Anthropic only: verify using output_config.format instead of a forced "
+                "tool_choice. Ignored in favour of the stored AIModelConfig row's mode "
+                "when one exists (a conflicting flag is an error). Models in "
+                "AIModelConfig's rejecting list use this mode automatically."
+            ),
+        )
+        parser.add_argument(
             "--yes",
             action="store_true",
             dest="assume_yes",
@@ -51,18 +62,36 @@ class Command(BaseCommand):
         model_id = options["model_id"]
         assume_yes = options["assume_yes"]
 
-        try:
-            provider = registry.build_provider(
-                config=AIModelConfig(family=family, model_id=model_id)
+        # The stored row decides the request mode, so what is verified is what the
+        # pipeline will send. Only a not-yet-created row takes the mode from the CLI.
+        config = AIModelConfig.objects.filter(family=family, model_id=model_id).first()
+        if config is None:
+            config = AIModelConfig(
+                family=family,
+                model_id=model_id,
+                requires_structured_output_format=options["structured_output_format"],
             )
+        elif options["structured_output_format"] and not config.uses_structured_output_format:
+            raise CommandError(
+                f"AIModelConfig {config} is in forced-tool mode; change its "
+                "'requires structured output format' setting in /admin/ rather than "
+                "verifying it in a different mode."
+            )
+        structured_output_format = config.uses_structured_output_format
+
+        try:
+            provider = registry.build_provider(config=config)
         except registry.MissingCredentialError as exc:
             raise CommandError(str(exc))
         except registry.UnknownProviderFamilyError as exc:
             raise CommandError(str(exc))
 
-        self.stdout.write(f"Verifying {family}:{model_id} ...\n")
+        mode = "structured-output format" if structured_output_format else "forced tool"
+        self.stdout.write(f"Verifying {family}:{model_id} ({mode} mode) ...\n")
 
-        results = run_verification_checks(provider=provider)
+        results = run_verification_checks(
+            provider=provider, structured_output_format=structured_output_format
+        )
 
         for result in results:
             status_word = self.style.SUCCESS("PASS") if result.passed else self.style.ERROR("FAIL")
@@ -83,7 +112,10 @@ class Command(BaseCommand):
                 result.label for result in results if result.inconclusive
             )
             persist_verification_results(
-                family=family, model_id=model_id, results=results
+                family=family,
+                model_id=model_id,
+                results=results,
+                structured_output_format=structured_output_format,
             )
             self.stdout.write(
                 self.style.WARNING(
@@ -101,7 +133,10 @@ class Command(BaseCommand):
             # operator decision, so it isn't gated behind --yes/the
             # confirmation prompt below.
             persist_verification_results(
-                family=family, model_id=model_id, results=results
+                family=family,
+                model_id=model_id,
+                results=results,
+                structured_output_format=structured_output_format,
             )
             sys.exit(1)
 
@@ -122,6 +157,9 @@ class Command(BaseCommand):
                 return
 
         outcome = persist_verification_results(
-            family=family, model_id=model_id, results=results
+            family=family,
+            model_id=model_id,
+            results=results,
+            structured_output_format=structured_output_format,
         )
         self.stdout.write(self.style.SUCCESS(f"Marked {outcome.config} as verified."))

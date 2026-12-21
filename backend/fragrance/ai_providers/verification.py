@@ -47,6 +47,7 @@ from dataclasses import dataclass
 
 import anthropic
 import openai
+from config.log_setup import redact
 from django.utils import timezone
 
 from ..llm import (
@@ -307,13 +308,44 @@ def _build_checks() -> list[dict]:
     ]
 
 
-def run_verification_checks(*, provider: StructuredLLMProvider) -> list[CheckResult]:
+# Words an Anthropic 400 uses when it rejects the request features the format
+# mode adds. Tune from real error text.
+_FORMAT_MODE_CAPABILITY_MARKERS = ("output_config", "effort", "schema", "format")
+
+
+def _is_format_mode_rejection(*, exc: Exception) -> bool:
+    message = str(getattr(exc, "message", "") or "").lower()
+    return any(marker in message for marker in _FORMAT_MODE_CAPABILITY_MARKERS)
+
+
+def _bad_request_detail(*, exc: Exception) -> str:
+    """
+    An Anthropic 400 body is validation text about the request and carries no
+    key material, so it is shown (truncated, redacted). OpenAI/Qwen error
+    bodies can embed a masked key fragment, so those keep the generic string.
+    """
+    if isinstance(exc, anthropic.BadRequestError):
+        message = str(getattr(exc, "message", "") or "")[:300]
+        if message:
+            return f"provider rejected request: {redact(text=message)}"
+    return f"provider rejected request: {sanitize_sdk_error_message(exc)}"
+
+
+def run_verification_checks(
+    *, provider: StructuredLLMProvider, structured_output_format: bool = False
+) -> list[CheckResult]:
     """
     Issues all five pipeline schema shapes against `provider` and validates
     each response. Never raises for a per-check provider/schema failure —
     those become a failing CheckResult so the caller can report every
     outcome together; only truly unexpected bugs in this function itself
     would propagate.
+
+    `structured_output_format` must be the mode `provider` was built in
+    (AIModelConfig.uses_structured_output_format). In that mode every
+    check sends output_config.format, so a BadRequestError on any check
+    is the API rejecting the model or the request shape and is a definitive
+    failure, not just on the enum check.
     """
     results: list[CheckResult] = []
     for check in _build_checks():
@@ -349,12 +381,22 @@ def run_verification_checks(*, provider: StructuredLLMProvider) -> list[CheckRes
             # same inconclusive=True treatment as the general `except
             # Exception` branch below: uninformative about model capability
             # either way.
+            #
+            # In structured-output-format mode all five checks send
+            # output_config.format (and effort), so a 400 that names one of
+            # those features is a definitive rejection of this model in this
+            # mode. Any other 400 (workspace id, spend limit, bad header) is
+            # still not capability evidence and stays inconclusive.
+            if structured_output_format and isinstance(exc, anthropic.BadRequestError):
+                inconclusive = not _is_format_mode_rejection(exc=exc)
+            else:
+                inconclusive = not structured_output_format and label != ENUM_CHECK_LABEL
             results.append(
                 CheckResult(
                     label=label,
                     passed=False,
-                    inconclusive=label != ENUM_CHECK_LABEL,
-                    detail=f"provider rejected request: {sanitize_sdk_error_message(exc)}",
+                    inconclusive=inconclusive,
+                    detail=_bad_request_detail(exc=exc),
                 )
             )
             continue
@@ -420,7 +462,11 @@ class PersistOutcome:
 
 
 def persist_verification_results(
-    *, family: str, model_id: str, results: list[CheckResult]
+    *,
+    family: str,
+    model_id: str,
+    results: list[CheckResult],
+    structured_output_format: bool | None = None,
 ) -> PersistOutcome:
     """
     Applies `results` to the matching AIModelConfig row for (family, model_id),
@@ -428,7 +474,9 @@ def persist_verification_results(
     responsible for telling the operator to create a row via /admin/ on
     "no_matching_row", and for surfacing "inconclusive" as a distinct message
     from "verification ran and the model failed some checks"; this function
-    never creates a row itself.
+    never creates a row itself. `structured_output_format` is the request mode
+    the checks ran in; it is recorded with the stamp so a later change of mode
+    invalidates it. Defaults to the row's current mode.
     """
     config = AIModelConfig.objects.filter(family=family, model_id=model_id).first()
     if config is None:
@@ -452,6 +500,11 @@ def persist_verification_results(
             result.label == ENUM_CHECK_LABEL and result.passed for result in results
         )
         config.verified_at = timezone.now()
+        config.verified_structured_output_format = (
+            config.uses_structured_output_format
+            if structured_output_format is None
+            else structured_output_format
+        )
         config.supports_enum_enforcement = enum_check_passed
         # "Strict schema" support has no single cross-family definition in
         # this codebase: Anthropic's adapter only ever requests strict tool
@@ -470,6 +523,7 @@ def persist_verification_results(
         config.save(
             update_fields=[
                 "verified_at",
+                "verified_structured_output_format",
                 "supports_enum_enforcement",
                 "supports_strict_schema",
             ]

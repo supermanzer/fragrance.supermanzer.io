@@ -36,6 +36,13 @@ class StructuredOutputError(Exception):
     """
 
 
+class StructuredOutputRefusal(StructuredOutputError):
+    """
+    The model declined the prompt (stop_reason "refusal"). Deterministic for a
+    given prompt and billed, so the run chain must not retry it.
+    """
+
+
 @runtime_checkable
 class StructuredLLMProvider(Protocol):
     def generate_structured(
@@ -50,7 +57,8 @@ class StructuredLLMProvider(Protocol):
         """
         Issue one structured-output call and return the parsed response as a
         dict matching `schema`. Must force the model to return exactly that
-        shape (Anthropic: forced tool_choice; OpenAI/Qwen: strict json_schema
+        shape (Anthropic: a forced tool_choice, or output_config.format for
+        models that reject forced tool use; OpenAI/Qwen: strict json_schema
         response_format) — never fall back to free-text parsing.
         """
         ...

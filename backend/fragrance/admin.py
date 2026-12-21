@@ -108,6 +108,7 @@ class AIModelConfigAdmin(admin.ModelAdmin):
         "family",
         "model_id",
         "is_active",
+        "requires_structured_output_format",
         "supports_strict_schema",
         "supports_enum_enforcement",
         "verified_at",
@@ -137,8 +138,15 @@ class AIModelConfigAdmin(admin.ModelAdmin):
         # verification, so a family/model_id edit must not leave a stale
         # True/timestamp standing on a row that now points at a different,
         # never-tested model.
-        if change and ("family" in form.changed_data or "model_id" in form.changed_data):
+        # requires_structured_output_format selects the request mode, so
+        # flipping it makes the stamp describe a request nobody verified.
+        if change and (
+            "family" in form.changed_data
+            or "model_id" in form.changed_data
+            or "requires_structured_output_format" in form.changed_data
+        ):
             obj.verified_at = None
+            obj.verified_structured_output_format = None
             obj.supports_enum_enforcement = False
             obj.supports_strict_schema = False
         super().save_model(request, obj, form, change)
@@ -159,7 +167,10 @@ class AIModelConfigAdmin(admin.ModelAdmin):
             )
             return HttpResponseRedirect(request.path)
 
-        results = run_verification_checks(provider=provider)
+        results = run_verification_checks(
+            provider=provider,
+            structured_output_format=obj.uses_structured_output_format,
+        )
         pass_count = sum(1 for result in results if result.passed)
         total = len(results)
         summary = "; ".join(
@@ -167,7 +178,10 @@ class AIModelConfigAdmin(admin.ModelAdmin):
         )
 
         outcome = persist_verification_results(
-            family=obj.family, model_id=obj.model_id, results=results
+            family=obj.family,
+            model_id=obj.model_id,
+            results=results,
+            structured_output_format=obj.uses_structured_output_format,
         )
 
         if outcome.status == "inconclusive":

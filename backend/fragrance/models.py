@@ -1,4 +1,5 @@
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, models, transaction
 from django.utils import timezone
 
@@ -14,6 +15,25 @@ AI_PROVIDER_FAMILIES = [
     ("openai", "OpenAI"),
     ("qwen", "Qwen"),
 ]
+
+
+# Anthropic models whose Messages API returns 400 invalid_request_error for a
+# forced tool_choice (type "tool" or "any"). Matched as model-id prefixes so a
+# dated snapshot id is covered too. A row for one of these always uses the
+# structured-output request mode (see AIModelConfig.uses_structured_output_format)
+# whatever its requires_structured_output_format flag says. Models that accept
+# forced tool_choice (Haiku 5.5, Sonnet 5, Opus 5, Opus 4.x, ...) are
+# deliberately absent. A newly released model that rejects it must be added
+# here or have its row's flag set. Matched on a "-" boundary (see
+# AIModelConfig.uses_structured_output_format).
+FORCED_TOOL_CHOICE_REJECTING_MODEL_PREFIXES = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+)
 
 
 BETA_SIGNUP_STATUSES = [
@@ -352,10 +372,27 @@ class AIModelConfig(models.Model):
     max_tokens_default = models.PositiveIntegerField(default=1024)
     supports_strict_schema = models.BooleanField(default=False)
     supports_enum_enforcement = models.BooleanField(default=False)
+    # Anthropic only. True selects the output_config.format request mode instead
+    # of a forced tool_choice, for models whose API rejects forced tool use. See
+    # uses_structured_output_format for the effective value, which also turns on
+    # for model ids in FORCED_TOOL_CHOICE_REJECTING_MODEL_PREFIXES.
+    requires_structured_output_format = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text=(
+            "Anthropic only. Use output_config.format instead of a forced tool_choice. "
+            "Not for Haiku 4.5, which does not support the effort parameter this mode sends."
+        ),
+    )
     is_active = models.BooleanField(default=False)
     verified_at = models.DateTimeField(
         null=True, blank=True
     )  # set by the verify_ai_model conformance harness
+    # The request mode the conformance run that earned verified_at used; the
+    # activation guard requires it to match the row's current mode.
+    verified_structured_output_format = models.BooleanField(
+        null=True, blank=True, editable=False
+    )
     notes = models.TextField(blank=True)
 
     class Meta:
@@ -381,7 +418,75 @@ class AIModelConfig(models.Model):
     def __str__(self) -> str:
         return f"{self.family}:{self.model_id}" + (" (active)" if self.is_active else "")
 
+    @property
+    def uses_structured_output_format(self) -> bool:
+        """
+        The request mode the Anthropic adapter must use for this row: True for
+        output_config.format, False for the forced tool_choice. Flag OR known
+        rejecting model id, so forgetting the flag on a 5.5 row cannot send a
+        request the API will 400.
+        """
+        if self.family != "anthropic":
+            return False
+        return self.requires_structured_output_format or any(
+            self.model_id == prefix or self.model_id.startswith(f"{prefix}-")
+            for prefix in FORCED_TOOL_CHOICE_REJECTING_MODEL_PREFIXES
+        )
+
+    def activation_problem(self) -> str | None:
+        """
+        Why this row may not be active, or None. A row in the structured-output
+        mode must carry a verified_at stamped by the conformance harness in that
+        same mode, and the stamp must still describe the row: it does not if
+        family, model_id or the mode flag changed since the stored row was saved,
+        because the harness verified a different request. The guard governs
+        becoming active or changing what an active row sends; re-saving a row
+        that is already active with the same request shape passes, so
+        verification can still repair it (a failed run must be able to reset its
+        capability flags). Rows in forced-tool mode are unaffected (the seeded
+        default row is active with verified_at null).
+        """
+        if not self.is_active or not self.uses_structured_output_format:
+            return None
+        message = (
+            f"{self.family}:{self.model_id} uses the structured-output request "
+            "mode and cannot be activated until the conformance check has passed "
+            "for it. Save it inactive, run 'Run conformance check now' (or "
+            "manage.py verify_ai_model), then activate it."
+        )
+        stored = None
+        if self.pk is not None:
+            stored = (
+                AIModelConfig.objects.filter(pk=self.pk)
+                .values("family", "model_id", "requires_structured_output_format", "is_active")
+                .first()
+            )
+        same_request_shape = stored is not None and (
+            stored["family"] == self.family
+            and stored["model_id"] == self.model_id
+            and stored["requires_structured_output_format"]
+            == self.requires_structured_output_format
+        )
+        if same_request_shape and stored["is_active"]:
+            return None
+        if (
+            self.verified_at is None
+            or self.verified_structured_output_format is not True
+            or (stored is not None and not same_request_shape)
+        ):
+            return message
+        return None
+
+    def clean(self) -> None:
+        super().clean()
+        problem = self.activation_problem()
+        if problem is not None:
+            raise ValidationError({"is_active": problem})
+
     def save(self, *args: object, **kwargs: object) -> None:
+        problem = self.activation_problem()
+        if problem is not None:
+            raise ValidationError({"is_active": problem})
         # Deactivate other rows *before* activating self — the reverse of
         # this method's original order — so this transaction never holds two
         # is_active=True rows at once, even momentarily: the partial unique

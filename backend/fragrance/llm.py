@@ -716,11 +716,19 @@ def _screen_copy(response: dict, names: list[str]) -> tuple[str, dict[str, str],
     as does an intro claiming more fragrances than there are.
     """
     rationales = response.get("rationales")
-    written = {
-        item["name"]: item.get("rationale")
-        for item in (rationales if isinstance(rationales, list) else [])
-        if isinstance(item, dict) and item.get("name") in names
-    }
+    # Providers do not guarantee enum capitalization, so match case-insensitively
+    # and map back to the confirmed name. Names that collide once case is
+    # ignored cannot be told apart, so those picks get no rationale here.
+    by_folded: dict[str, list[str]] = {}
+    for name in names:
+        by_folded.setdefault(name.casefold(), []).append(name)
+    written: dict[str, object] = {}
+    for item in (rationales if isinstance(rationales, list) else []):
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        candidates = by_folded.get(item["name"].casefold(), [])
+        if len(candidates) == 1:
+            written[candidates[0]] = item.get("rationale")
     intro = _safe_text(value=response.get("intro"))
     if _overstates_count(text=intro, count=len(names)):
         intro = ""

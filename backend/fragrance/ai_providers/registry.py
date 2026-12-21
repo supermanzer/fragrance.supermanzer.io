@@ -72,6 +72,7 @@ def build_provider(*, config: AIModelConfig) -> StructuredLLMProvider:
             model_id=config.model_id,
             api_key=api_key,
             workspace_id=getattr(settings, "ANTHROPIC_WORKSPACE_ID", ""),
+            structured_output_format=config.uses_structured_output_format,
         )
     return provider_class(model_id=config.model_id, api_key=api_key)
 

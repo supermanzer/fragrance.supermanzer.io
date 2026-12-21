@@ -25,6 +25,7 @@ from kombu.exceptions import OperationalError
 from .ai_providers import registry
 from .ai_providers.base import (
     StructuredLLMProvider,
+    StructuredOutputRefusal,
     sanitize_sdk_error_message,
     sanitized_exc_info,
     sanitized_exception,
@@ -108,11 +109,17 @@ NON_RETRYABLE_CONFIG_EXCEPTIONS = (
 
 
 # Failures that end the retry chain at once. Dedup exhaustion means the model
-# kept answering with fragrances the user already has, and a blown LLM call
-# budget means a loop in the pipeline: more attempts would mostly repeat the spend. Everything else, including a month's search yielding
-# too few new fragrances (InsufficientCandidatesError), gets the next-day retry,
-# when the search results can differ.
-FINAL_RUN_EXCEPTIONS = (DedupExhaustedError, LLMCallBudgetExceeded)
+# kept answering with fragrances the user already has, a blown LLM call
+# budget means a loop in the pipeline, and a model refusal repeats for the
+# same prompt: more attempts would mostly repeat the spend. Everything else,
+# including a month's search yielding too few new fragrances
+# (InsufficientCandidatesError), gets the next-day retry, when the search
+# results can differ.
+FINAL_RUN_EXCEPTIONS = (
+    DedupExhaustedError,
+    LLMCallBudgetExceeded,
+    StructuredOutputRefusal,
+)
 
 
 RATING_ACTIONS = ('own', 'like', 'dislike')
