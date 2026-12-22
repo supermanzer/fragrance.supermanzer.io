@@ -19,7 +19,7 @@ export interface CollectionHit {
 
 export type SearchScope = 'recommendations' | 'collection'
 
-interface SearchResponse {
+export interface SearchResponse {
   recommendations: RecommendationHit[]
   collection: CollectionHit[]
   // Cap the server applied, and whether each list had more matches than it returned.
@@ -33,7 +33,7 @@ export const SEARCH_MIN_LENGTH = 2
 export const SEARCH_MAX_LENGTH = 100
 const DEBOUNCE_MS = 250
 
-function isTooManyRequests(err: unknown): boolean {
+export function isTooManyRequests(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
   const e = err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } }
   return e.status === 429 || e.statusCode === 429 || e.response?.status === 429

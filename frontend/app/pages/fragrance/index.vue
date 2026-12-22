@@ -30,6 +30,8 @@
     <FragranceSearch
       scope="collection"
       class="mb-8"
+      :list-filter="listFilter"
+      @filter="listFilter.apply"
     />
 
     <!-- Filtering tabs -->
@@ -38,10 +40,13 @@
       color="primary"
       density="compact"
     >
-      <v-tab value="">All</v-tab>
-      <v-tab value="own">Own</v-tab>
-      <v-tab value="like">Like</v-tab>
-      <v-tab value="dislike">Dislike</v-tab>
+      <v-tab
+        v-for="tab in tabs"
+        :key="tab.value"
+        :value="tab.value"
+      >
+        {{ tab.title }}<template v-if="tabCounts"> ({{ tabCounts[tab.value] }})</template>
+      </v-tab>
     </v-tabs>
 
     <!-- Refetch progress bar: space always reserved, bar itself gated -->
@@ -60,7 +65,7 @@
     <v-fade-transition mode="out-in">
       <!-- First load: SSR paint through first fetch resolving, unknown shape -->
       <div
-        v-if="!hasLoaded"
+        v-if="!hasLoaded || listFilter.pending"
         key="loading-first"
         class="d-flex flex-column align-center justify-center text-center py-16"
       >
@@ -78,13 +83,13 @@
 
       <!-- Populated state: card grid, dimmed during a tab-switch refetch -->
       <v-row
-        v-else-if="fragrances.length"
+        v-else-if="visibleFragrances.length"
         key="populated"
         class="ga-4"
         :style="{ opacity: loading ? 0.45 : 1, pointerEvents: loading ? 'none' : 'auto', transition: 'opacity 150ms' }"
       >
         <v-col
-          v-for="item in fragrances"
+          v-for="item in visibleFragrances"
           :key="item.id"
           cols="12"
           sm="6"
@@ -163,6 +168,29 @@
           </v-card>
         </v-col>
       </v-row>
+
+      <!-- Search filter matched nothing under this tab -->
+      <div
+        v-else-if="!loading && !error && listFilter.ids"
+        key="no-matches"
+        class="d-flex flex-column align-center justify-center text-center py-16"
+      >
+        <v-icon
+          icon="mdi-text-search-variant"
+          size="64"
+          class="text-medium-emphasis mb-4"
+        />
+        <p class="text-body-1 text-medium-emphasis mb-6">
+          No matches for “{{ listFilter.query }}”{{ activeTab ? ' under this tab' : '' }}.
+        </p>
+        <v-btn
+          variant="text"
+          rounded="lg"
+          @click="listFilter.apply('')"
+        >
+          Clear filter
+        </v-btn>
+      </div>
 
       <!-- Empty state: unfiltered vs. filtered copy/CTAs -->
       <div
@@ -414,6 +442,8 @@ import { isSubscriptionRequired } from '~/composables/useApi'
 import { useGoTo } from 'vuetify'
 import { statusColor } from '~/utils/rating'
 import { prefersReducedMotion } from '~/utils/browse'
+import { useListFilter } from '~/composables/useListFilter'
+import type { CollectionHit } from '~/composables/useSearch'
 
 const { fragrances, loading, hasLoaded, error, fetchFragrances, createFragrance, updateFragrance, deleteFragrance, invalidatePending } = useFragrance()
 const { isLapsed } = useSubscription()
@@ -445,6 +475,7 @@ async function runImport(): Promise<void> {
     snackbar.value = true
     closeImportDialog()
     await fetchFragrances(activeTabStatus.value)
+    await listFilter.refresh()
   }
 }
 
@@ -455,6 +486,25 @@ const statusOptions = [
 ]
 
 const activeTab = ref('')
+const tabs = [
+  { title: 'All', value: '' },
+  { title: 'Own', value: 'own' },
+  { title: 'Like', value: 'like' },
+  { title: 'Dislike', value: 'dislike' },
+]
+
+// --- Search filter: /fragrance?q=<text> ---
+const listFilter = useListFilter('collection')
+const visibleFragrances = computed(() => fragrances.value.filter((f) => listFilter.matches(f.id)))
+// Counted from the search hits, which cover every status; only shown while filtering.
+const tabCounts = computed<Record<string, number> | null>(() => {
+  if (!listFilter.ids) return null
+  const hits = listFilter.hits as CollectionHit[]
+  return Object.fromEntries(tabs.map(({ value }) => [
+    value,
+    value ? hits.filter((hit) => hit.status === value).length : hits.length,
+  ]))
+})
 
 const activeTabStatus = computed<FragranceInput['status'] | undefined>(() => {
   return activeTab.value === 'own' || activeTab.value === 'like' || activeTab.value === 'dislike'
@@ -501,8 +551,11 @@ watch(
 
 async function applyFocus(focusParam: string): Promise<void> {
   const id = /^\d+$/.test(focusParam) ? Number(focusParam) : NaN
-  // Clear the query first so a refresh or back-navigation does not repeat the jump.
-  await router.replace({ query: {} })
+  // Keep the search filter unless it would hide the target.
+  await listFilter.settle()
+  const q = listFilter.matches(id) ? listFilter.query : ''
+  // Clear the jump first so a refresh or back-navigation does not repeat it.
+  await router.replace({ query: q ? { q } : {} })
   // The target may be hidden by a status tab, so show everything before looking for it.
   if (activeTab.value !== '') {
     activeTab.value = ''
@@ -524,6 +577,8 @@ async function applyFocus(focusParam: string): Promise<void> {
   document.getElementById(`fragrance-${id}`)?.getBoundingClientRect()
   pulseReduced.value = reduced
   focusedId.value = id
+  // Leaving an empty state, the grid arrives only after the fade.
+  if (!document.getElementById(`fragrance-${id}`)) await new Promise((resolve) => setTimeout(resolve, 350))
   // Arm the timer before scrolling so it runs from class-add time and a later call can cancel it.
   pulseTimer = setTimeout(() => {
     if (focusSeq === mySeq) focusedId.value = null
@@ -573,8 +628,10 @@ async function save(): Promise<void> {
   saving.value = true
   try {
     let strandedFetch = false
+    let savedId: number
     if (editTarget.value) {
       const updated = await updateFragrance(editTarget.value.id, { ...draft })
+      savedId = updated.id
       strandedFetch = loading.value
       invalidatePending()
       const idx = fragrances.value.findIndex((f) => f.id === updated.id)
@@ -588,6 +645,7 @@ async function save(): Promise<void> {
       }
     } else {
       const created = await createFragrance({ ...draft })
+      savedId = created.id
       strandedFetch = loading.value
       invalidatePending()
       if (matchesActiveFilter(created)) {
@@ -603,6 +661,12 @@ async function save(): Promise<void> {
     // never runs once superseded. If one was stranded, re-fetch the active tab so
     // the grid settles on genuinely correct data instead of freezing mid-dim.
     if (strandedFetch) await fetchFragrances(activeTabStatus.value)
+    // A new or renamed row may enter or leave the search filter.
+    await listFilter.refresh()
+    if (!listFilter.matches(savedId)) {
+      snackbarText.value = 'Saved — not shown under this filter'
+      snackbar.value = true
+    }
   } catch (err: unknown) {
     if (!isSubscriptionRequired(err)) throw err
     readOnlyNotice.value = READ_ONLY_WRITE_NOTICE
@@ -635,6 +699,7 @@ async function doDelete(): Promise<void> {
     // See save()'s comment: a fetch stranded by invalidatePending() never clears
     // loading/hasLoaded on its own, so re-fetch the active tab to resettle the grid.
     if (strandedFetch) await fetchFragrances(activeTabStatus.value)
+    await listFilter.refresh()
   } catch (err: unknown) {
     if (!isSubscriptionRequired(err)) throw err
     deleteReadOnlyNotice.value = READ_ONLY_WRITE_NOTICE

@@ -9,6 +9,8 @@
       scope="recommendations"
       class="mb-8"
       :disabled="!hasLoaded"
+      :list-filter="listFilter"
+      @filter="listFilter.apply"
     />
 
     <div
@@ -31,7 +33,7 @@
 
     <VFadeTransition mode="out-in">
       <VSkeletonLoader
-        v-if="!hasLoaded"
+        v-if="!hasLoaded || listFilter.pending"
         key="loading"
         type="heading, list-item-three-line@3"
       />
@@ -78,6 +80,26 @@
           class="mt-6"
         >
           See your runs
+        </VBtn>
+      </div>
+
+      <div
+        v-else-if="!groups.length"
+        key="no-matches"
+        class="text-center pa-8"
+      >
+        <VIcon
+          icon="mdi-text-search-variant"
+          size="64"
+          class="text-medium-emphasis mb-4"
+        />
+        <p class="text-body-1 text-medium-emphasis mb-6">No matches for “{{ listFilter.query }}”.</p>
+        <VBtn
+          variant="text"
+          rounded="lg"
+          @click="listFilter.apply('')"
+        >
+          Clear filter
         </VBtn>
       </div>
 
@@ -136,6 +158,7 @@ import type { RatingFeedback } from '~/composables/useRating'
 import type { Recommendation } from '~/composables/useRuns'
 import { groupByLetter, prefersReducedMotion } from '~/utils/browse'
 import type { RatingAction } from '~/utils/rating'
+import { useListFilter } from '~/composables/useListFilter'
 
 const JUMP_ROW_MIN_PICKS = 20
 
@@ -143,7 +166,9 @@ const { picks, hasLoaded, error, ratingInFlight, fetchRecommendations, ratePick 
 const goTo = useGoTo()
 const snackbar = ref<RatingFeedback | null>(null)
 
-const groups = computed(() => groupByLetter(picks.value))
+// --- Search filter: /recommendations?q=<text> ---
+const listFilter = useListFilter('recommendations')
+const groups = computed(() => groupByLetter(picks.value.filter(p => listFilter.matches(p.id))))
 const showJumpRow = computed(() => !error.value && picks.value.length >= JUMP_ROW_MIN_PICKS)
 
 const subhead = computed(() => {

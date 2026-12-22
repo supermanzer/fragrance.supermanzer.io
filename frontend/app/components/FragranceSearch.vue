@@ -1,7 +1,8 @@
 <template>
-  <div>
+  <div @keydown.enter="onEnter">
     <VAutocomplete
       v-model="selected"
+      v-model:menu="menuOpen"
       v-model:search="query"
       :items="items"
       item-title="name"
@@ -27,6 +28,7 @@
       :style="{ maxWidth: maxWidthCss }"
       @compositionstart="composing = true"
       @compositionend="onCompositionEnd"
+      @click:clear="emit('filter', '')"
     >
       <template #item="{ props: itemProps, item }">
         <VListItem
@@ -118,6 +120,58 @@
     >
       {{ liveMessage }}
     </div>
+
+    <div
+      v-if="listFilter?.query"
+      class="mt-3"
+    >
+      <div class="d-flex flex-wrap align-center ga-2">
+        <VChip
+          color="primary"
+          variant="tonal"
+          prepend-icon="mdi-filter-outline"
+          style="max-width: 100%"
+        >
+          <span class="text-truncate">{{ filterLabel }}</span>
+        </VChip>
+        <VBtn
+          variant="text"
+          size="small"
+          color="primary"
+          @click="emit('filter', '')"
+        >
+          Clear
+        </VBtn>
+      </div>
+      <p
+        v-if="listFilter.truncated"
+        class="text-caption text-medium-emphasis mt-1 mb-0"
+      >
+        Showing the first {{ listFilter.hits.length }} matches. Add more of the name to narrow it.
+      </p>
+      <p
+        v-if="listFilter.error"
+        class="text-body-2 text-error mt-1 mb-0"
+      >
+        {{ listFilter.error === 'throttled' ? 'Too many searches in a minute.' : "The filter didn't go through." }}
+        Showing everything.
+        <VBtn
+          variant="text"
+          size="small"
+          color="primary"
+          @click="listFilter.refresh()"
+        >
+          Try again
+        </VBtn>
+      </p>
+    </div>
+    <div
+      class="d-sr-only"
+      role="status"
+      aria-live="polite"
+    >
+      {{ filterAnnouncement }}
+    </div>
   </div>
 </template>
 
@@ -130,6 +184,7 @@ import {
   type RecommendationHit,
   type SearchScope,
 } from '~/composables/useSearch'
+import type { ListFilter } from '~/composables/useListFilter'
 import { formatMonthYear } from '~/utils/browse'
 import { statusColor } from '~/utils/rating'
 
@@ -143,13 +198,18 @@ const props = withDefaults(defineProps<{
   readonly scope: SearchScope
   readonly maxWidth?: string | number
   readonly disabled?: boolean
+  /** The page's list filter. Without it, Enter does nothing extra. */
+  readonly listFilter?: ListFilter
 }>(), {
   maxWidth: 480,
   disabled: false,
+  listFilter: undefined,
 })
 
 const emit = defineEmits<{
   select: [item: HitItem]
+  /** Filter the page's list by this text; an empty string removes the filter. */
+  filter: [query: string]
 }>()
 
 const { recommendations, collection, limit, truncated, state, setQuery, retry, reset } = useSearch(() => props.scope)
@@ -158,6 +218,8 @@ const { recommendations, collection, limit, truncated, state, setQuery, retry, r
 const query = ref('')
 const selected = ref<HitItem | null>(null)
 const composing = ref(false)
+const menuOpen = ref(false)
+const route = useRoute()
 
 const trimmedQuery = computed(() => (query.value ?? '').trim())
 const maxWidthCss = computed(() =>
@@ -188,6 +250,36 @@ const liveMessage = computed(() => {
   return n === 1 ? '1 result' : `${n} results`
 })
 
+const filterLabel = computed(() => {
+  const filter = props.listFilter
+  if (!filter?.query) return ''
+  const text = `Filtered by “${filter.query}”`
+  if (filter.pending) return `${text} · searching…`
+  if (filter.error) return text
+  const n = filter.hits.length
+  return `${text} · ${n} ${n === 1 ? 'match' : 'matches'}`
+})
+
+const filterAnnouncement = ref('')
+watch(filterLabel, (label, previous) => {
+  if (label) filterAnnouncement.value = props.listFilter?.error ? `${label}. The filter didn't go through.` : label
+  else if (previous) filterAnnouncement.value = 'Filter cleared'
+})
+
+// Only Enter in the text input counts. A highlighted dropdown item holds focus in the
+// teleported menu, so its Enter never reaches this element and selects as usual.
+function onEnter(event: KeyboardEvent): void {
+  if (!props.listFilter || !(event.target instanceof HTMLInputElement)) return
+  if (event.isComposing || composing.value) return
+  const text = trimmedQuery.value
+  if (text && text.length < SEARCH_MIN_LENGTH) return
+  if (!text && !props.listFilter.query) return
+  // Drop the pending typeahead so a late response cannot reopen the menu over the list.
+  reset()
+  menuOpen.value = false
+  emit('filter', text)
+}
+
 // Typing while an IME composition is in flight would search half-formed text.
 watch(query, (value) => {
   if (composing.value) return
@@ -205,6 +297,9 @@ watch(selected, async (hit) => {
   const target = hit.kind === 'rec'
     ? { path: '/runs', query: { run: String(hit.run), pick: String(hit.id) } }
     : { path: '/fragrance', query: { focus: String(hit.id) } }
+  // A jump within this page keeps its filter; the page drops it if it would hide the target.
+  const q = props.listFilter?.query
+  if (q && route.path === target.path) Object.assign(target.query, { q })
   await navigateTo(target)
   reset()
   selected.value = null

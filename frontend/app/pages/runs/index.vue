@@ -89,6 +89,8 @@
     <FragranceSearch
       scope="recommendations"
       class="mb-8"
+      :list-filter="listFilter"
+      @filter="listFilter.apply"
     />
 
     <RunStatusNotice
@@ -101,7 +103,7 @@
 
     <VFadeTransition mode="out-in">
       <VSkeletonLoader
-        v-if="loading"
+        v-if="loading || listFilter.pending"
         key="loading"
         type="list-item-two-line@4"
       />
@@ -211,6 +213,26 @@
         />
       </div>
 
+      <div
+        v-else-if="!visibleRuns.length"
+        key="no-matches"
+        class="text-center pa-8"
+      >
+        <VIcon
+          icon="mdi-text-search-variant"
+          size="64"
+          class="text-medium-emphasis mb-4"
+        />
+        <p class="text-body-1 text-medium-emphasis mb-6">No matches for “{{ listFilter.query }}”.</p>
+        <VBtn
+          variant="text"
+          rounded="lg"
+          @click="listFilter.apply('')"
+        >
+          Clear filter
+        </VBtn>
+      </div>
+
       <VExpansionPanels
         v-else
         key="populated"
@@ -219,7 +241,7 @@
         v-model="openPanels"
       >
         <VExpansionPanel
-          v-for="run in runs"
+          v-for="run in visibleRuns"
           :id="`run-${run.id}`"
           :key="run.id"
         >
@@ -389,7 +411,7 @@
                 v-if="run.picks.length"
                 class="text-caption text-medium-emphasis mb-4"
               >
-                {{ run.picks.length }} picks this month
+                {{ run.picks.length }} {{ listFilter.ids ? (run.picks.length === 1 ? 'matching pick' : 'matching picks') : 'picks this month' }}
               </p>
 
               <div class="d-flex flex-column">
@@ -434,6 +456,7 @@ import { isSubscriptionRequired } from '~/composables/useApi'
 import { useGoTo } from 'vuetify'
 import type { RatingAction } from '~/utils/rating'
 import { prefersReducedMotion } from '~/utils/browse'
+import { useListFilter } from '~/composables/useListFilter'
 
 const {
   runs,
@@ -554,6 +577,28 @@ const router = useRouter()
 const goTo = useGoTo()
 const snackbar = ref<{ message: string; color: 'success' | 'error' | 'info' } | null>(null)
 
+// --- Search filter: /runs?q=<text> ---
+const listFilter = useListFilter('recommendations')
+// Only runs holding a match, each showing only its matching picks.
+const visibleRuns = computed(() => {
+  if (!listFilter.ids) return runs.value
+  return runs.value
+    .map(run => ({ ...run, picks: run.picks.filter(p => listFilter.matches(p.id)) }))
+    .filter(run => run.picks.length)
+})
+// Panels are addressed by position: expand every match, and go back to the default on clear.
+watch(
+  () => listFilter.ids ? visibleRuns.value.map(r => r.id).join() : null,
+  (matched) => {
+    openPanels.value = matched === null ? [0] : visibleRuns.value.map((_, i) => i)
+  },
+)
+// New picks (polling, Run now) may match too.
+watch(
+  () => runs.value.reduce((n, run) => n + run.picks.length, 0),
+  () => { if (ready.value) void listFilter.refresh() },
+)
+
 onMounted(async () => {
   await fetchRuns()
   ready.value = true
@@ -572,9 +617,17 @@ watch(
 
 async function applyDeepLink(runParam: string, pickParam: string | null): Promise<void> {
   const runId = /^\d+$/.test(runParam) ? Number(runParam) : NaN
-  const index = runs.value.findIndex(r => r.id === runId)
-  // Clear the query first so a refresh or back-navigation does not repeat the jump.
-  await router.replace({ query: {} })
+  const pickId = pickParam !== null && /^\d+$/.test(pickParam) ? Number(pickParam) : null
+  // Keep the search filter unless it would hide the target.
+  await listFilter.settle()
+  const exists = runs.value.some(r => r.id === runId)
+  const shown = visibleRuns.value.some(r => r.id === runId) && (pickId === null || listFilter.matches(pickId))
+  const q = !exists || shown ? listFilter.query : ''
+  // Clear the jump first so a refresh or back-navigation does not repeat it.
+  await router.replace({ query: q ? { q } : {} })
+  // Let a cleared filter reset the panels before choosing one.
+  await nextTick()
+  const index = visibleRuns.value.findIndex(r => r.id === runId)
   if (index === -1) {
     snackbar.value = { message: 'That run is no longer in your list.', color: 'info' }
     return
@@ -584,10 +637,11 @@ async function applyDeepLink(runParam: string, pickParam: string | null): Promis
   await nextTick()
   // The panel takes ~250ms to expand; scrolling earlier lands short of the target.
   if (!reduced) await new Promise(resolve => setTimeout(resolve, 260))
+  // Leaving the no-matches state, the panels arrive only after the fade.
+  if (!document.getElementById(`run-${runId}`)) await new Promise(resolve => setTimeout(resolve, 350))
   await goTo(`#run-${runId}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
 
-  const pickId = pickParam !== null && /^\d+$/.test(pickParam) ? Number(pickParam) : null
-  if (pickId !== null && runs.value[index]?.picks.some(p => p.id === pickId)) {
+  if (pickId !== null && visibleRuns.value[index]?.picks.some(p => p.id === pickId)) {
     highlightedPick.value = pickId
     setTimeout(() => {
       if (highlightedPick.value === pickId) highlightedPick.value = null
