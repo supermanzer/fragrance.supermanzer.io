@@ -4,6 +4,7 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 from fragrance.llm import (
     EVALUATION_SCHEMA,
+    MAX_EVALUATION_DUPLICATES,
     EvaluationOutputError,
     check_evaluation,
     evaluate_fragrance,
@@ -31,6 +32,16 @@ class CheckEvaluationTests(TestCase):
         )
         self.assertEqual(problems, [])
         self.assertEqual([d["owned_index"] for d in checked["duplicates"]], [0, 1, 2])
+
+    def test_more_duplicates_than_the_cap_are_truncated_to_the_strongest(self) -> None:
+        duplicates = [_dup(i, "low") for i in range(MAX_EVALUATION_DUPLICATES + 1)]
+        duplicates.append(_dup(MAX_EVALUATION_DUPLICATES + 1, "high"))
+        checked, problems = check_evaluation(
+            response=good_answer(duplicates=duplicates), owned_count=len(duplicates)
+        )
+        self.assertEqual(problems, [])
+        self.assertEqual(len(checked["duplicates"]), MAX_EVALUATION_DUPLICATES)
+        self.assertEqual(checked["duplicates"][0]["owned_index"], MAX_EVALUATION_DUPLICATES + 1)
 
     def test_unsent_owned_index_is_rejected(self) -> None:
         for bad in (3, -1, 99, "1", None, True, 1.0):

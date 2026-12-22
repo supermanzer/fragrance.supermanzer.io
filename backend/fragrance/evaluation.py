@@ -27,6 +27,7 @@ from .grounding import (
 )
 from .llm import evaluate_fragrance, extract_fragrances
 from .models import Fragrance, FragranceEvaluation, PreferenceProfile
+from .plaintext import plain_text
 from .search import FRAGRANCE_SOURCE_SITES, bounded_result, searxng_search
 from .slugs import houses_compatible, name_in_text, slugify_house, slugify_name
 
@@ -179,6 +180,8 @@ def gather_description(*, name: str, house: str, snippet: str) -> str:
     names the fragrance (the check verify_candidates uses). A failed search is not an error:
     the snippet alone is still a description.
     """
+    # Candidates stored before results were cleaned at the search can still carry markup.
+    snippet = plain_text(value=snippet)
     parts = [snippet] if snippet else []
     query = f"{_without_site_operators(f'{name} {house}')} fragrance notes accords perfumer {_SITE_FILTER}"
     try:
