@@ -454,15 +454,27 @@
     <!-- Snackbar for transient feedback. One-way :model-value avoids Vuetify
          fighting the ref on timeout: the update:model-value handler nulls the
          ref so `:model-value` settles to false and the snackbar closes cleanly. -->
+    <!-- Light surface with a status-coloured outline and icon, like the app's tonal alerts
+         but opaque so it stays legible over page content. -->
     <VSnackbar
       :model-value="!!snackbar"
-      :color="snackbar?.color"
       :timeout="4000"
-      variant="flat"
+      color="surface"
+      variant="elevated"
+      :elevation="3"
+      rounded="lg"
       location="top"
+      :class="['runs-snackbar', `runs-snackbar--${snackbar?.color ?? 'info'}`]"
       @update:model-value="(v) => { if (!v) snackbar = null }"
     >
-      {{ snackbar?.message }}
+      <div class="d-flex align-center ga-3">
+        <VIcon
+          :icon="snackbarIcon"
+          :color="snackbar?.color"
+          size="22"
+        />
+        <span class="text-body-2">{{ snackbar?.message }}</span>
+      </div>
     </VSnackbar>
   </div>
 </template>
@@ -593,6 +605,11 @@ const route = useRoute()
 const router = useRouter()
 const goTo = useGoTo()
 const snackbar = ref<{ message: string; color: 'success' | 'error' | 'info' } | null>(null)
+const snackbarIcon = computed(() => ({
+  success: 'mdi-check-circle-outline',
+  error: 'mdi-alert-circle-outline',
+  info: 'mdi-information-outline',
+})[snackbar.value?.color ?? 'info'])
 
 // --- Search filter: /runs?q=<text> ---
 const listFilter = useListFilter('recommendations')
@@ -784,6 +801,19 @@ async function handleRate(pick: Recommendation, action: RatingAction): Promise<v
 </script>
 
 <style scoped>
+/* Content-sized rather than Vuetify's 344-672px band; outline carries the status colour. */
+.runs-snackbar :deep(.v-snackbar__wrapper) {
+  min-width: 0;
+  width: fit-content;
+  max-width: min(420px, calc(100vw - 32px));
+  border: 1px solid var(--snack-accent, rgb(var(--v-theme-info)));
+}
+.runs-snackbar :deep(.v-snackbar__content) {
+  padding: 12px 16px;
+}
+.runs-snackbar--success { --snack-accent: rgb(var(--v-theme-success)); }
+.runs-snackbar--error { --snack-accent: rgb(var(--v-theme-error)); }
+.runs-snackbar--info { --snack-accent: rgb(var(--v-theme-info)); }
 .run-panel {
   position: relative;
 }
