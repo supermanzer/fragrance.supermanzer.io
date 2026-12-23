@@ -458,8 +458,8 @@
       :model-value="!!snackbar"
       :color="snackbar?.color"
       :timeout="4000"
-      variant="tonal"
-      location="bottom"
+      variant="flat"
+      location="top"
       @update:model-value="(v) => { if (!v) snackbar = null }"
     >
       {{ snackbar?.message }}
@@ -646,10 +646,15 @@ watch(
 
 // The link button: keep the real href (visible, copyable, middle-clickable), but handle a
 // plain click here so the hash updates, a repeat click still scrolls, and the URL is copied.
+// Set by the link button so the hash change it causes scrolls without toggling the panel.
+let keepPanelsForHash: string | null = null
+
 async function copyRunLink(event: MouseEvent, runId: number): Promise<void> {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return
   event.preventDefault()
   const hash = `#run-${runId}`
+  // Opening the panel is for arriving at a link, not for copying one: leave it as it was.
+  keepPanelsForHash = hash
   try {
     const url = new URL(router.resolve({ query: route.query, hash }).href, window.location.origin)
     await navigator.clipboard.writeText(url.toString())
@@ -659,6 +664,8 @@ async function copyRunLink(event: MouseEvent, runId: number): Promise<void> {
   }
   if (route.hash === hash) await applyDeepLink(String(runId), null, hash)
   else await router.push({ query: route.query, hash })
+  // Normally consumed by applyDeepLink; this covers a navigation that never reached it.
+  setTimeout(() => { keepPanelsForHash = null }, 1000)
 }
 
 async function applyDeepLink(runParam: string, pickParam: string | null, hash: string = ''): Promise<void> {
@@ -679,10 +686,14 @@ async function applyDeepLink(runParam: string, pickParam: string | null, hash: s
     return
   }
   const reduced = prefersReducedMotion()
-  openPanels.value = [index]
-  await nextTick()
-  // The panel takes ~250ms to expand; scrolling earlier lands short of the target.
-  if (!reduced) await new Promise(resolve => setTimeout(resolve, 260))
+  const keepPanels = hash !== '' && hash === keepPanelsForHash
+  keepPanelsForHash = null
+  if (!keepPanels) {
+    openPanels.value = [index]
+    await nextTick()
+    // The panel takes ~250ms to expand; scrolling earlier lands short of the target.
+    if (!reduced) await new Promise(resolve => setTimeout(resolve, 260))
+  }
   // Leaving the no-matches state, the panels arrive only after the fade.
   if (!document.getElementById(`run-${runId}`)) await new Promise(resolve => setTimeout(resolve, 350))
   await goTo(`#run-${runId}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
