@@ -244,9 +244,11 @@
           v-for="run in visibleRuns"
           :id="`run-${run.id}`"
           :key="run.id"
+          class="run-panel"
         >
           <VExpansionPanelTitle>
-            <div class="d-flex align-center w-100 mr-4">
+            <!-- mr-12 keeps the chips clear of the link button positioned beside the title -->
+            <div class="d-flex align-center w-100 mr-12">
               <span class="text-body-1">{{ formatDate(run.triggered_at) }}</span>
 
               <template v-if="run.status === 'failed'">
@@ -321,6 +323,21 @@
               </template>
             </div>
           </VExpansionPanelTitle>
+
+          <!-- Sibling of the title, not a child: the title renders a <button>, and a link
+               inside it would be invalid HTML and would toggle the panel when clicked. -->
+          <div class="run-link">
+            <VBtn
+              :href="`#run-${run.id}`"
+              icon="mdi-link-variant"
+              variant="text"
+              size="small"
+              density="comfortable"
+              class="text-medium-emphasis"
+              :aria-label="`Link to the ${formatDate(run.triggered_at)} run`"
+              @click="copyRunLink($event, run.id)"
+            />
+          </div>
 
           <VExpansionPanelText>
             <!-- In progress -->
@@ -615,7 +632,36 @@ watch(
   { immediate: true },
 )
 
-async function applyDeepLink(runParam: string, pickParam: string | null): Promise<void> {
+// Anchor link: /runs#run-<id>. Runs on first load, on in-page hash changes and on
+// back/forward. The ?run= deep link wins when both are present (it clears the hash).
+watch(
+  () => [ready.value, route.hash, route.query.run] as const,
+  ([isReady, hash, runParam]) => {
+    if (!isReady || runParam !== undefined) return
+    const match = /^#run-(.+)$/.exec(hash)
+    if (match) void applyDeepLink(match[1]!, null, hash)
+  },
+  { immediate: true },
+)
+
+// The link button: keep the real href (visible, copyable, middle-clickable), but handle a
+// plain click here so the hash updates, a repeat click still scrolls, and the URL is copied.
+async function copyRunLink(event: MouseEvent, runId: number): Promise<void> {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return
+  event.preventDefault()
+  const hash = `#run-${runId}`
+  try {
+    const url = new URL(router.resolve({ query: route.query, hash }).href, window.location.origin)
+    await navigator.clipboard.writeText(url.toString())
+    snackbar.value = { message: 'Link copied', color: 'success' }
+  } catch {
+    // Clipboard unavailable (insecure context or denied): the URL still updates.
+  }
+  if (route.hash === hash) await applyDeepLink(String(runId), null, hash)
+  else await router.push({ query: route.query, hash })
+}
+
+async function applyDeepLink(runParam: string, pickParam: string | null, hash: string = ''): Promise<void> {
   const runId = /^\d+$/.test(runParam) ? Number(runParam) : NaN
   const pickId = pickParam !== null && /^\d+$/.test(pickParam) ? Number(pickParam) : null
   // Keep the search filter unless it would hide the target.
@@ -624,7 +670,7 @@ async function applyDeepLink(runParam: string, pickParam: string | null): Promis
   const shown = visibleRuns.value.some(r => r.id === runId) && (pickId === null || listFilter.matches(pickId))
   const q = !exists || shown ? listFilter.query : ''
   // Clear the jump first so a refresh or back-navigation does not repeat it.
-  await router.replace({ query: q ? { q } : {} })
+  await router.replace({ query: q ? { q } : {}, hash })
   // Let a cleared filter reset the panels before choosing one.
   await nextTick()
   const index = visibleRuns.value.findIndex(r => r.id === runId)
@@ -725,3 +771,22 @@ async function handleRate(pick: Recommendation, action: RatingAction): Promise<v
   snackbar.value = await ratePick(pick, action)
 }
 </script>
+
+<style scoped>
+.run-panel {
+  position: relative;
+}
+/* Sits over the title's right edge, left of the expand chevron. */
+.run-link {
+  position: absolute;
+  top: 0;
+  right: 56px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  height: 48px;
+}
+.run-panel.v-expansion-panel--active > .run-link {
+  height: 64px;
+}
+</style>
