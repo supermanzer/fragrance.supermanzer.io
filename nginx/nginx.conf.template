@@ -41,6 +41,13 @@ http {
     # and confirmation mail are behind these endpoints).
     limit_req_zone $binary_remote_addr zone=recipient:10m rate=10r/m;
 
+    # Catch-all edge limit for the rest of /api/ (search, evaluations, collection, runs...).
+    # The DRF throttles (e.g. search 120/min) fail open if Redis is down; this is the
+    # Redis-independent backstop. 300r/m (5/s) per real client IP with burst=60 is well above
+    # what a page load fires in parallel, so normal use never sees a 429. Locations with their
+    # own limit_req below (auth, confirm, beta, recipient, billing) do not inherit this one.
+    limit_req_zone $binary_remote_addr zone=api:10m rate=300r/m;
+
     # nginx answers a tripped limit_req with 503 by default, which a client cannot
     # distinguish from a genuinely broken upstream. 429 is the correct semantics — "you are
     # going too fast", not "we are broken" — and it is what the beta signup page checks for.
@@ -122,6 +129,7 @@ http {
         }
 
         location /api/ {
+            limit_req zone=api burst=60 nodelay;
             # Django SecurityMiddleware sets these too; hide its copies so the
             # server-level add_header versions don't stack into duplicates.
             proxy_hide_header  X-Content-Type-Options;
