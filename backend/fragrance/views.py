@@ -34,7 +34,14 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from . import billing, recipient
 from .ai_providers.base import sanitize_sdk_error_message, sanitized_exc_info
-from .browse import SEARCH_MAX_LENGTH, SEARCH_MIN_LENGTH, SEARCH_RESULT_CAP, matches_identity
+from .browse import (
+    SEARCH_MAX_LENGTH,
+    SEARCH_MIN_LENGTH,
+    SEARCH_RESULT_CAP,
+    SEARCH_SCOPED_RESULT_CAP,
+    SEARCH_SCOPES,
+    matches_identity,
+)
 from .models import (
     MAX_COLLECTION_SIZE,
     BetaSignup,
@@ -1367,7 +1374,15 @@ class RecommendationListView(generics.ListAPIView):
 
 
 class GlobalSearchView(APIView):
-    """Grouped name/house search over the caller's recommendations and collection."""
+    """
+    Name/house search over the caller's recommendations and collection.
+
+    ?scope=recommendations|collection searches only that list (cap 100); the
+    other list is returned as []. Omitting scope searches both (cap 25 each).
+    The response always has `recommendations`, `collection`, `limit` (the cap
+    applied) and `truncated` ({recommendations, collection} booleans, true only
+    when more matches exist than were returned).
+    """
 
     throttle_classes = [FailOpenScopedRateThrottle]
     throttle_scope = "search"
@@ -1384,22 +1399,43 @@ class GlobalSearchView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        recommendations = matches_identity(
-            queryset=Recommendation.objects.filter(  # ty: ignore[unresolved-attribute]
-                user=request.user, status="confirmed"
-            ).select_related("run").defer("run__email_html"),
-            q=q,
-        ).order_by("name_slug", "house_slug", "id")[:SEARCH_RESULT_CAP]
-        collection = matches_identity(
-            queryset=Fragrance.objects.filter(user=request.user),  # ty: ignore[unresolved-attribute]
-            q=q,
-        ).order_by("name_slug", "house_slug", "id")[:SEARCH_RESULT_CAP]
+        scope = request.query_params.get("scope")
+        if scope is not None and scope not in SEARCH_SCOPES:
+            return Response(
+                {"detail": f"scope must be one of: {', '.join(SEARCH_SCOPES)}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        limit = SEARCH_RESULT_CAP if scope is None else SEARCH_SCOPED_RESULT_CAP
+        recommendations: list[Recommendation] = []
+        collection: list[Fragrance] = []
+        if scope in (None, "recommendations"):
+            recommendations = list(
+                matches_identity(
+                    queryset=Recommendation.objects.filter(  # ty: ignore[unresolved-attribute]
+                        user=request.user, status="confirmed"
+                    ).select_related("run").defer("run__email_html"),
+                    q=q,
+                ).order_by("name_slug", "house_slug", "id")[: limit + 1]
+            )
+        if scope in (None, "collection"):
+            collection = list(
+                matches_identity(
+                    queryset=Fragrance.objects.filter(user=request.user),  # ty: ignore[unresolved-attribute]
+                    q=q,
+                ).order_by("name_slug", "house_slug", "id")[: limit + 1]
+            )
+        truncated = {
+            "recommendations": len(recommendations) > limit,
+            "collection": len(collection) > limit,
+        }
         return Response(
             {
                 "recommendations": SearchRecommendationSerializer(
-                    recommendations, many=True
+                    recommendations[:limit], many=True
                 ).data,
-                "collection": SearchCollectionSerializer(collection, many=True).data,
+                "collection": SearchCollectionSerializer(collection[:limit], many=True).data,
+                "limit": limit,
+                "truncated": truncated,
             }
         )
 

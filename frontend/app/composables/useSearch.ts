@@ -1,3 +1,4 @@
+import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useApi, isAuthError } from '~/composables/useApi'
 
 export interface RecommendationHit {
@@ -16,28 +17,34 @@ export interface CollectionHit {
   status: 'own' | 'like' | 'dislike'
 }
 
-interface SearchResponse {
+export type SearchScope = 'recommendations' | 'collection'
+
+export interface SearchResponse {
   recommendations: RecommendationHit[]
   collection: CollectionHit[]
+  // Cap the server applied, and whether each list had more matches than it returned.
+  limit: number
+  truncated: { recommendations: boolean; collection: boolean }
 }
 
 export type SearchState = 'idle' | 'loading' | 'ready' | 'error' | 'throttled'
 
 export const SEARCH_MIN_LENGTH = 2
 export const SEARCH_MAX_LENGTH = 100
-export const SEARCH_RESULT_CAP = 25
 const DEBOUNCE_MS = 250
 
-function isTooManyRequests(err: unknown): boolean {
+export function isTooManyRequests(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
   const e = err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } }
   return e.status === 429 || e.statusCode === 429 || e.response?.status === 429
 }
 
-export function useSearch() {
+export function useSearch(scope: MaybeRefOrGetter<SearchScope>) {
   const { api } = useApi()
   const recommendations = ref<RecommendationHit[]>([])
   const collection = ref<CollectionHit[]>([])
+  const limit = ref(0)
+  const truncated = ref(false)
   const state = ref<SearchState>('idle')
   const lastQuery = ref('')
 
@@ -59,6 +66,7 @@ export function useSearch() {
     cancel()
     recommendations.value = []
     collection.value = []
+    truncated.value = false
     lastQuery.value = ''
     state.value = 'idle'
   }
@@ -67,16 +75,21 @@ export function useSearch() {
     controller?.abort()
     controller = new AbortController()
     const mySeq = ++seq
+    // Read the scope per request so a reactive source is honoured.
+    const currentScope = toValue(scope)
     lastQuery.value = query
     state.value = 'loading'
     try {
       const data = await api<SearchResponse>('/search/', {
-        query: { q: query },
+        query: { q: query, scope: currentScope },
         signal: controller.signal,
       })
       if (mySeq !== seq) return
       recommendations.value = data.recommendations
       collection.value = data.collection
+      limit.value = data.limit ?? 0
+      // Optional chaining so a frontend deployed ahead of the backend degrades quietly.
+      truncated.value = data.truncated?.[currentScope] ?? false
       state.value = 'ready'
     } catch (err: unknown) {
       if (mySeq !== seq) return
@@ -109,5 +122,5 @@ export function useSearch() {
 
   onUnmounted(cancel)
 
-  return { recommendations, collection, state, setQuery, retry, reset }
+  return { recommendations, collection, limit, truncated, state, setQuery, retry, reset }
 }
