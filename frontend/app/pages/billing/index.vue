@@ -455,9 +455,12 @@
       @dismiss="dismissDialog"
     />
 
-    <v-snackbar v-model="snackbar.show" timeout="6000" location="bottom" rounded="lg">
-      {{ snackbar.message }}
-    </v-snackbar>
+    <AppSnackbar
+      v-model="snackbar.show"
+      :message="snackbar.message"
+      :color="snackbar.color"
+      :timeout="6000"
+    />
 
     <v-overlay
       :model-value="portalRedirecting"
@@ -638,9 +641,12 @@ const pendingBody = computed(() => {
     : `Your ${current} term runs until ${date}. Then you'll be charged ${price} a month. Nothing is charged today.`
 })
 
-const snackbar = reactive({ show: false, message: '' })
-function notify(message: string): void {
+const snackbar = reactive<{ show: boolean, message: string, color: 'success' | 'info' }>(
+  { show: false, message: '', color: 'success' },
+)
+function notify(message: string, color: 'success' | 'info' = 'success'): void {
   snackbar.message = message
+  snackbar.color = color
   snackbar.show = true
 }
 
@@ -717,10 +723,10 @@ async function confirmSwitch(): Promise<void> {
       dialogOpen.value = false
       if (code === 'already_scheduled') {
         await fetchPlanChange()
-        notify('A plan change was already scheduled. Here are the details.')
+        notify('A plan change was already scheduled. Here are the details.', 'info')
       } else if (code === 'same_plan') {
         await fetchPlanChange()
-        notify("You're already on that plan.")
+        notify("You're already on that plan.", 'info')
       } else if (code === 'cancellation_scheduled') {
         await fetchPlanChange()
       } else {
@@ -1086,7 +1092,7 @@ async function subscribe(slug: string): Promise<void> {
     }
     if (err?.status === 409) {
       await refreshSubscription()
-      notify('Your subscription status has changed. Here are the latest details.')
+      notify('Your subscription status has changed. Here are the latest details.', 'info')
       return
     }
     if (err?.status === 429) {

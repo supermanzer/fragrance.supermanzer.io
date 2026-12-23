@@ -324,19 +324,18 @@
     </v-dialog>
 
     <!-- Shared feedback snackbar: import results and saved-but-filtered-out notices -->
-    <v-snackbar v-model="snackbar" :timeout="4000" location="bottom">
-      {{ snackbarText }}
-    </v-snackbar>
+    <AppSnackbar
+      v-model="snackbar"
+      :message="snackbarText"
+      color="success"
+    />
 
-    <v-snackbar
+    <AppSnackbar
       :model-value="!!notFoundNotice"
+      :message="notFoundNotice ?? ''"
       color="info"
-      :timeout="4000"
-      location="bottom"
-      @update:model-value="(v: boolean) => { if (!v) notFoundNotice = null }"
-    >
-      {{ notFoundNotice }}
-    </v-snackbar>
+      @update:model-value="(v) => { if (!v) notFoundNotice = null }"
+    />
 
     <!-- Add / Edit dialog -->
     <v-dialog v-model="dialog" max-width="480">
