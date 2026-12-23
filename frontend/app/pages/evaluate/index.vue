@@ -149,9 +149,11 @@
       @added="onAdded"
     />
 
-    <v-snackbar v-model="snackbar" :timeout="4000" location="bottom">
-      {{ snackbarText }}
-    </v-snackbar>
+    <AppSnackbar
+      v-model="snackbar"
+      :message="snackbarText"
+      :color="snackbarColor"
+    />
   </div>
 </template>
 
@@ -193,6 +195,7 @@ const addOpen = ref(false)
 const addedIds = ref<Set<number>>(new Set())
 const snackbar = ref(false)
 const snackbarText = ref('')
+const snackbarColor = ref<'success' | 'error'>('success')
 // Set by "refine" so the search field comes back holding the earlier query.
 const refineQuery = ref('')
 
@@ -239,6 +242,7 @@ async function onRemove(id: number): Promise<void> {
   const removed = await remove(id)
   if (!removed && actionError.value) {
     snackbarText.value = actionError.value
+    snackbarColor.value = 'error'
     snackbar.value = true
   }
 }
@@ -246,6 +250,7 @@ async function onRemove(id: number): Promise<void> {
 function onAdded(fragrance: Fragrance): void {
   if (current.value) addedIds.value = new Set(addedIds.value).add(current.value.id)
   snackbarText.value = `Added ${fragrance.name} to your collection`
+  snackbarColor.value = 'success'
   snackbar.value = true
 }
 

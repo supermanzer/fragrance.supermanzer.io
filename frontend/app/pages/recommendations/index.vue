@@ -138,16 +138,12 @@
       </div>
     </VFadeTransition>
 
-    <VSnackbar
+    <AppSnackbar
       :model-value="!!snackbar"
+      :message="snackbar?.message"
       :color="snackbar?.color"
-      :timeout="4000"
-      variant="tonal"
-      location="bottom"
       @update:model-value="(v) => { if (!v) snackbar = null }"
-    >
-      {{ snackbar?.message }}
-    </VSnackbar>
+    />
   </div>
 </template>
 
