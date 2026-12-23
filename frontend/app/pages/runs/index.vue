@@ -244,9 +244,11 @@
           v-for="run in visibleRuns"
           :id="`run-${run.id}`"
           :key="run.id"
+          class="run-panel"
         >
           <VExpansionPanelTitle>
-            <div class="d-flex align-center w-100 mr-4">
+            <!-- mr-12 keeps the chips clear of the link button positioned beside the title -->
+            <div class="d-flex align-center w-100 mr-12">
               <span class="text-body-1">{{ formatDate(run.triggered_at) }}</span>
 
               <template v-if="run.status === 'failed'">
@@ -321,6 +323,21 @@
               </template>
             </div>
           </VExpansionPanelTitle>
+
+          <!-- Sibling of the title, not a child: the title renders a <button>, and a link
+               inside it would be invalid HTML and would toggle the panel when clicked. -->
+          <div class="run-link">
+            <VBtn
+              :href="`#run-${run.id}`"
+              icon="mdi-link-variant"
+              variant="text"
+              size="small"
+              density="comfortable"
+              class="text-medium-emphasis"
+              :aria-label="`Link to the ${formatDate(run.triggered_at)} run`"
+              @click="copyRunLink($event, run.id)"
+            />
+          </div>
 
           <VExpansionPanelText>
             <!-- In progress -->
@@ -437,15 +454,27 @@
     <!-- Snackbar for transient feedback. One-way :model-value avoids Vuetify
          fighting the ref on timeout: the update:model-value handler nulls the
          ref so `:model-value` settles to false and the snackbar closes cleanly. -->
+    <!-- Light surface with a status-coloured outline and icon, like the app's tonal alerts
+         but opaque so it stays legible over page content. -->
     <VSnackbar
       :model-value="!!snackbar"
-      :color="snackbar?.color"
       :timeout="4000"
-      variant="tonal"
-      location="bottom"
+      color="surface"
+      variant="elevated"
+      :elevation="3"
+      rounded="lg"
+      location="top"
+      :class="['runs-snackbar', `runs-snackbar--${snackbar?.color ?? 'info'}`]"
       @update:model-value="(v) => { if (!v) snackbar = null }"
     >
-      {{ snackbar?.message }}
+      <div class="d-flex align-center ga-3">
+        <VIcon
+          :icon="snackbarIcon"
+          :color="snackbar?.color"
+          size="22"
+        />
+        <span class="text-body-2">{{ snackbar?.message }}</span>
+      </div>
     </VSnackbar>
   </div>
 </template>
@@ -576,6 +605,11 @@ const route = useRoute()
 const router = useRouter()
 const goTo = useGoTo()
 const snackbar = ref<{ message: string; color: 'success' | 'error' | 'info' } | null>(null)
+const snackbarIcon = computed(() => ({
+  success: 'mdi-check-circle-outline',
+  error: 'mdi-alert-circle-outline',
+  info: 'mdi-information-outline',
+})[snackbar.value?.color ?? 'info'])
 
 // --- Search filter: /runs?q=<text> ---
 const listFilter = useListFilter('recommendations')
@@ -615,7 +649,43 @@ watch(
   { immediate: true },
 )
 
-async function applyDeepLink(runParam: string, pickParam: string | null): Promise<void> {
+// Anchor link: /runs#run-<id>. Runs on first load, on in-page hash changes and on
+// back/forward. The ?run= deep link wins when both are present (it clears the hash).
+watch(
+  () => [ready.value, route.hash, route.query.run] as const,
+  ([isReady, hash, runParam]) => {
+    if (!isReady || runParam !== undefined) return
+    const match = /^#run-(.+)$/.exec(hash)
+    if (match) void applyDeepLink(match[1]!, null, hash)
+  },
+  { immediate: true },
+)
+
+// The link button: keep the real href (visible, copyable, middle-clickable), but handle a
+// plain click here so the hash updates, a repeat click still scrolls, and the URL is copied.
+// Set by the link button so the hash change it causes scrolls without toggling the panel.
+let keepPanelsForHash: string | null = null
+
+async function copyRunLink(event: MouseEvent, runId: number): Promise<void> {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return
+  event.preventDefault()
+  const hash = `#run-${runId}`
+  // Opening the panel is for arriving at a link, not for copying one: leave it as it was.
+  keepPanelsForHash = hash
+  try {
+    const url = new URL(router.resolve({ query: route.query, hash }).href, window.location.origin)
+    await navigator.clipboard.writeText(url.toString())
+    snackbar.value = { message: 'Link copied', color: 'success' }
+  } catch {
+    // Clipboard unavailable (insecure context or denied): the URL still updates.
+  }
+  if (route.hash === hash) await applyDeepLink(String(runId), null, hash)
+  else await router.push({ query: route.query, hash })
+  // Normally consumed by applyDeepLink; this covers a navigation that never reached it.
+  setTimeout(() => { keepPanelsForHash = null }, 1000)
+}
+
+async function applyDeepLink(runParam: string, pickParam: string | null, hash: string = ''): Promise<void> {
   const runId = /^\d+$/.test(runParam) ? Number(runParam) : NaN
   const pickId = pickParam !== null && /^\d+$/.test(pickParam) ? Number(pickParam) : null
   // Keep the search filter unless it would hide the target.
@@ -624,7 +694,7 @@ async function applyDeepLink(runParam: string, pickParam: string | null): Promis
   const shown = visibleRuns.value.some(r => r.id === runId) && (pickId === null || listFilter.matches(pickId))
   const q = !exists || shown ? listFilter.query : ''
   // Clear the jump first so a refresh or back-navigation does not repeat it.
-  await router.replace({ query: q ? { q } : {} })
+  await router.replace({ query: q ? { q } : {}, hash })
   // Let a cleared filter reset the panels before choosing one.
   await nextTick()
   const index = visibleRuns.value.findIndex(r => r.id === runId)
@@ -633,10 +703,14 @@ async function applyDeepLink(runParam: string, pickParam: string | null): Promis
     return
   }
   const reduced = prefersReducedMotion()
-  openPanels.value = [index]
-  await nextTick()
-  // The panel takes ~250ms to expand; scrolling earlier lands short of the target.
-  if (!reduced) await new Promise(resolve => setTimeout(resolve, 260))
+  const keepPanels = hash !== '' && hash === keepPanelsForHash
+  keepPanelsForHash = null
+  if (!keepPanels) {
+    openPanels.value = [index]
+    await nextTick()
+    // The panel takes ~250ms to expand; scrolling earlier lands short of the target.
+    if (!reduced) await new Promise(resolve => setTimeout(resolve, 260))
+  }
   // Leaving the no-matches state, the panels arrive only after the fade.
   if (!document.getElementById(`run-${runId}`)) await new Promise(resolve => setTimeout(resolve, 350))
   await goTo(`#run-${runId}`, { offset: -80, duration: reduced ? 0 : 250, easing: 'easeOutCubic' })
@@ -725,3 +799,35 @@ async function handleRate(pick: Recommendation, action: RatingAction): Promise<v
   snackbar.value = await ratePick(pick, action)
 }
 </script>
+
+<style scoped>
+/* Content-sized rather than Vuetify's 344-672px band; outline carries the status colour. */
+.runs-snackbar :deep(.v-snackbar__wrapper) {
+  min-width: 0;
+  width: fit-content;
+  max-width: min(420px, calc(100vw - 32px));
+  border: 1px solid var(--snack-accent, rgb(var(--v-theme-info)));
+}
+.runs-snackbar :deep(.v-snackbar__content) {
+  padding: 12px 16px;
+}
+.runs-snackbar--success { --snack-accent: rgb(var(--v-theme-success)); }
+.runs-snackbar--error { --snack-accent: rgb(var(--v-theme-error)); }
+.runs-snackbar--info { --snack-accent: rgb(var(--v-theme-info)); }
+.run-panel {
+  position: relative;
+}
+/* Sits over the title's right edge, left of the expand chevron. */
+.run-link {
+  position: absolute;
+  top: 0;
+  right: 56px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  height: 48px;
+}
+.run-panel.v-expansion-panel--active > .run-link {
+  height: 64px;
+}
+</style>
