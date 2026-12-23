@@ -215,8 +215,9 @@ def _contains_enum(node: object) -> bool:
     to decide whether to request Anthropic's `strict: true` tool mode, which
     grammar-enforces `enum` but requires `additionalProperties: false`
     throughout and does not support minItems/maxItems — so it's requested only
-    for schemas that actually need enum enforcement (currently: email content
-    only), preserving the pre-refactor request shape for the other three calls.
+    for schemas that actually need enum enforcement (email content and the
+    fragrance evaluation), preserving the pre-refactor request shape for the
+    other calls. tests/ai/test_strict_schemas.py guards those constraints.
     """
     if isinstance(node, dict):
         if "enum" in node:

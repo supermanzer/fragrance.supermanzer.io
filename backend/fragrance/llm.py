@@ -295,7 +295,9 @@ EVALUATION_SCHEMA = {
         },
         "duplicates": {
             "type": "array",
-            "maxItems": MAX_EVALUATION_DUPLICATES,
+            # No maxItems: the enum makes Anthropic use strict mode, which rejects it.
+            # check_evaluation enforces the cap.
+            "description": f"At most {MAX_EVALUATION_DUPLICATES} entries, strongest overlap first.",
             "items": {
                 "type": "object",
                 "properties": {

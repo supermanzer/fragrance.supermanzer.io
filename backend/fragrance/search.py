@@ -19,6 +19,7 @@ from .deadline import check_deadline
 from .dedup import batch_known, build_known_fragrances, normalize_label, partition_candidates
 from .grounding import source_url_or_empty
 from .models import PreferenceProfile, Recommendation
+from .plaintext import plain_text
 from .slugs import name_in_text
 
 logger = logging.getLogger(__name__)
@@ -85,9 +86,9 @@ def searxng_search(query: str, num_results: int = 5, pageno: int = 1) -> list[di
     )
     return [
         {
-            "title": r.get("title", ""),
+            "title": plain_text(value=r.get("title")),
             "url": r.get("url", ""),
-            "content": r.get("content", ""),
+            "content": plain_text(value=r.get("content")),
         }
         for r in all_results[:num_results]
     ]
